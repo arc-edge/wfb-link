@@ -38,7 +38,7 @@ Use one common signal shape for aggregate RX and stream-level RX:
 RadioLinkSignalSummary
   state: unsupported | unknown | fresh | stale | disconnected
   quality_level: null | 0 | 1 | 2 | 3 | 4
-  quality_label: unknown | none | poor | weak | fair | good | excellent
+  quality_label: unknown | poor | weak | fair | good | excellent
   quality_basis: rssi_dbm_average | rssi_dbm_last | unsupported | no_valid_samples
   last_sample_unix_ms: null | u64
   rssi_dbm: Metric

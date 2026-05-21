@@ -768,8 +768,10 @@ impl RuntimeRxSignalMetric {
         if other.sample_count == 0 {
             return;
         }
+        let self_sum = self.reconstructed_sum();
+        let other_sum = other.reconstructed_sum();
         self.sample_count = self.sample_count.saturating_add(other.sample_count);
-        self.sum = self.sum.saturating_add(other.sum);
+        self.sum = self_sum.saturating_add(other_sum);
         if let Some(last) = other.last {
             self.last = Some(last);
         }
@@ -784,6 +786,20 @@ impl RuntimeRxSignalMetric {
             (left, None) => left,
         };
         self.average = Some(rounded_average_i64(self.sum, self.sample_count));
+    }
+
+    fn reconstructed_sum(&self) -> i64 {
+        if self.sample_count == 0 {
+            return 0;
+        }
+        if self.sum != 0 {
+            return self.sum;
+        }
+        let count = i64::try_from(self.sample_count).unwrap_or(i64::MAX);
+        self.average
+            .or_else(|| self.last.map(i64::from))
+            .unwrap_or(0)
+            .saturating_mul(count)
     }
 }
 
@@ -958,14 +974,18 @@ impl Default for RuntimeRxSignalSummary {
 }
 
 impl RuntimeRxSignalSummary {
+    pub fn unsupported() -> Self {
+        let mut signal = Self::default();
+        signal.mark_unsupported();
+        signal
+    }
+
     pub fn observe_frame(&mut self, frame: &RxFrame) {
         self.observe_frame_at(frame, runtime_unix_ms());
     }
 
     pub fn observe_frame_at(&mut self, frame: &RxFrame, unix_ms: u64) {
-        if self.stale_after_ms == 0 {
-            self.stale_after_ms = RUNTIME_RX_SIGNAL_STALE_AFTER_MS;
-        }
+        self.ensure_stale_after_ms();
         self.metadata.observe_frame(frame);
         let mut observed_valid_metric = false;
         if frame.rssi_dbm_valid {
@@ -1001,22 +1021,19 @@ impl RuntimeRxSignalSummary {
         }
         if other.stale_after_ms != 0 {
             self.stale_after_ms = other.stale_after_ms;
-        } else if self.stale_after_ms == 0 {
-            self.stale_after_ms = RUNTIME_RX_SIGNAL_STALE_AFTER_MS;
         }
+        self.ensure_stale_after_ms();
         self.refresh_state(runtime_unix_ms());
     }
 
     pub fn refresh_state(&mut self, now_unix_ms: u64) {
-        if self.stale_after_ms == 0 {
-            self.stale_after_ms = RUNTIME_RX_SIGNAL_STALE_AFTER_MS;
+        self.ensure_stale_after_ms();
+        if self.state == RuntimeRxSignalState::Unsupported && !self.has_valid_samples() {
+            self.mark_unsupported();
+            return;
         }
         self.refresh_quality();
-        let stale_after_ms = if self.stale_after_ms == 0 {
-            RUNTIME_RX_SIGNAL_STALE_AFTER_MS
-        } else {
-            self.stale_after_ms
-        };
+        let stale_after_ms = self.stale_after_ms;
         self.state = match self.last_sample_unix_ms {
             Some(last) if now_unix_ms.saturating_sub(last) <= stale_after_ms => {
                 RuntimeRxSignalState::Fresh
@@ -1028,6 +1045,26 @@ impl RuntimeRxSignalSummary {
 
     pub fn mark_disconnected(&mut self) {
         self.state = RuntimeRxSignalState::Disconnected;
+    }
+
+    pub fn mark_unsupported(&mut self) {
+        self.state = RuntimeRxSignalState::Unsupported;
+        self.quality_level = None;
+        self.quality_label = RuntimeRxSignalQualityLabel::Unknown;
+        self.quality_basis = RuntimeRxSignalQualityBasis::Unsupported;
+        self.ensure_stale_after_ms();
+    }
+
+    fn ensure_stale_after_ms(&mut self) {
+        if self.stale_after_ms == 0 {
+            self.stale_after_ms = RUNTIME_RX_SIGNAL_STALE_AFTER_MS;
+        }
+    }
+
+    fn has_valid_samples(&self) -> bool {
+        self.rssi_dbm.sample_count > 0
+            || self.snr_db.sample_count > 0
+            || self.noise_dbm.sample_count > 0
     }
 
     fn refresh_quality(&mut self) {
@@ -16569,6 +16606,65 @@ mod tests {
             super::RuntimeRxSignalQualityBasis::NoValidSamples
         );
         assert_eq!(signal.state, super::RuntimeRxSignalState::Unknown);
+    }
+
+    #[test]
+    fn runtime_signal_metric_merge_preserves_deserialized_average() {
+        let mut aggregate: super::RuntimeRxSignalMetric =
+            serde_json::from_value(serde_json::json!({
+                "sample_count": 2,
+                "last": -55,
+                "min": -65,
+                "max": -55,
+                "average": -60
+            }))
+            .expect("deserialized aggregate metric");
+        let update: super::RuntimeRxSignalMetric = serde_json::from_value(serde_json::json!({
+            "sample_count": 1,
+            "last": -75,
+            "min": -75,
+            "max": -75,
+            "average": -75
+        }))
+        .expect("deserialized update metric");
+
+        aggregate.merge(&update);
+
+        assert_eq!(aggregate.sample_count, 3);
+        assert_eq!(aggregate.last, Some(-75));
+        assert_eq!(aggregate.min, Some(-75));
+        assert_eq!(aggregate.max, Some(-55));
+        assert_eq!(aggregate.average, Some(-65));
+    }
+
+    #[test]
+    fn runtime_signal_unsupported_state_is_explicit_until_samples_arrive() {
+        let mut signal = super::RuntimeRxSignalSummary::unsupported();
+
+        assert_eq!(signal.state, super::RuntimeRxSignalState::Unsupported);
+        assert_eq!(signal.quality_level, None);
+        assert_eq!(
+            signal.quality_basis,
+            super::RuntimeRxSignalQualityBasis::Unsupported
+        );
+
+        signal.refresh_state(1_000);
+        assert_eq!(signal.state, super::RuntimeRxSignalState::Unsupported);
+        assert_eq!(
+            signal.quality_basis,
+            super::RuntimeRxSignalQualityBasis::Unsupported
+        );
+
+        let mut frame = runtime_rx_frame(vec![0x08; 24]);
+        frame.rssi_dbm = -62;
+        signal.observe_frame_at(&frame, 1_100);
+
+        assert_eq!(signal.state, super::RuntimeRxSignalState::Fresh);
+        assert_eq!(signal.quality_level, Some(2));
+        assert_eq!(
+            signal.quality_basis,
+            super::RuntimeRxSignalQualityBasis::RssiDbmAverage
+        );
     }
 
     #[test]

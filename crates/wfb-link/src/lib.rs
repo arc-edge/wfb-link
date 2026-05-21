@@ -3313,9 +3313,11 @@ fn rx_signal_average(rx: &Value, metric: &str) -> Option<i64> {
 }
 
 fn rx_signal_summary_from_json(signal: Option<&Value>) -> RuntimeRxSignalSummary {
-    signal
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
+    let Some(signal) = signal else {
+        return RuntimeRxSignalSummary::unsupported();
+    };
+    serde_json::from_value(signal.clone())
+        .ok()
         .unwrap_or_default()
 }
 
@@ -3538,7 +3540,7 @@ mod tests {
                 forwarded_frames: 8,
                 forwarded_bytes: 4096,
                 last_rx_unix_ms: Some(5678),
-                signal: RuntimeRxSignalSummary::default(),
+                signal: RuntimeRxSignalSummary::unsupported(),
             })
         );
         assert!(streams[1].degraded);
@@ -3628,6 +3630,65 @@ mod tests {
         let stream_rx = streams[0].rx.expect("stream rx health");
         assert_eq!(stream_rx.signal.rssi_dbm.average, Some(-67));
         assert_eq!(stream_rx.signal.quality_level, Some(2));
+    }
+
+    #[test]
+    fn link_health_marks_absent_signal_blocks_unsupported() {
+        let endpoints = LinkEndpoints {
+            tunnel: None,
+            streams: vec![LinkStreamEndpoint {
+                name: "video-down".to_string(),
+                direction: LinkDirection::Rx,
+                local_udp: "127.0.0.1:5804".parse().unwrap(),
+                payload_kind: PayloadKind::RawApplicationDatagram,
+                criticality: StreamCriticality::Required,
+                stream: Some(WfbStreamId {
+                    link_id: Some(1),
+                    radio_port: 4,
+                }),
+            }],
+        };
+        let backend = serde_json::json!({
+            "rx": {
+                "buffers_read": 1,
+                "rx_forwards": [{
+                    "config": {
+                        "channel_id": {
+                            "link_id": 1,
+                            "radio_port": 4
+                        }
+                    },
+                    "forwarded_bytes": 4096,
+                    "last_rx_unix_ms": 5678,
+                    "counters": {
+                        "forwarded": 8
+                    }
+                }]
+            }
+        });
+
+        let rx = link_rx_health_from_json(backend.get("rx"));
+        let streams = link_stream_health_from_backend_json(&endpoints, &backend, &[]);
+        let stream_rx = streams[0].rx.as_ref().expect("stream rx health");
+
+        assert_eq!(
+            rx.signal.state,
+            wfb_radio_runtime::RuntimeRxSignalState::Unsupported
+        );
+        assert_eq!(
+            rx.signal.quality_basis,
+            wfb_radio_runtime::RuntimeRxSignalQualityBasis::Unsupported
+        );
+        assert_eq!(rx.signal.quality_level, None);
+        assert_eq!(
+            stream_rx.signal.state,
+            wfb_radio_runtime::RuntimeRxSignalState::Unsupported
+        );
+        assert_eq!(
+            stream_rx.signal.quality_basis,
+            wfb_radio_runtime::RuntimeRxSignalQualityBasis::Unsupported
+        );
+        assert_eq!(stream_rx.signal.quality_level, None);
     }
 
     #[test]
