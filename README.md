@@ -274,15 +274,16 @@ scripts/build-android-sdk-consumer-smoke.sh
 See [Android SDK integration](docs/android-sdk.md) for manifest, USB handoff,
 asset/key provisioning, threading, and current Android limitations.
 
-For the first alpha integration from another Rust repository:
+For Rust integration from another repository, pin the current baseline tag:
 
 ```toml
-wfb-link = { git = "https://github.com/arc-edge/wfb-link.git", tag = "v0.1.0-alpha.4" }
+wfb-link = { git = "https://github.com/arc-edge/wfb-link.git", tag = "v0.1.0" }
 ```
 
-`v0.1.0-alpha.4` includes the combined managed raw application stream plus
-optional tunnel backend path, along with the alpha.3 managed-stream smoke gate
-and best-effort helper degradation semantics.
+`v0.1.0` is the first baseline release. It includes the managed raw
+application stream and optional tunnel backend paths, the Android USBHost SDK
+surface and smoke/consumer gates, and the structured radio-link metadata feed
+for aggregate and per-stream RX signal quality.
 
 ## Current Limitations
 
@@ -300,8 +301,9 @@ and best-effort helper degradation semantics.
   production init, apply monitor opmode, parse RX frames, submit TX frames, and
   run an intent-gated managed raw-application stream smoke with packaged
   Android `wfb_tx`/`wfb_rx` helpers. Short-range Pixel 7 Pro validation has
-  passed against the Linux peer. Android still needs NDK CI and product app
-  packaging before it should be treated as release-grade.
+  passed against the Linux peer. Product apps still own permission UX,
+  foreground-service policy, helper/key packaging, and release artifact
+  promotion.
 - `ManagedWfbStreamsBackend` is the first managed raw-application multi-stream
   path. It can now include one optional managed tunnel. Required helper exits
   fail startup; best-effort helper exits degrade only the named stream, or

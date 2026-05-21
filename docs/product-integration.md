@@ -50,11 +50,11 @@ wfb-link = { path = "crates/wfb-link" }
 ```
 
 From another repo, use the final Git location and revision policy chosen for the
-product. For the first alpha integration, pin the Git tag:
+product. For the current baseline integration, pin the Git tag:
 
 ```toml
 [dependencies]
-wfb-link = { git = "https://github.com/arc-edge/wfb-link.git", tag = "v0.1.0-alpha.4" }
+wfb-link = { git = "https://github.com/arc-edge/wfb-link.git", tag = "v0.1.0" }
 ```
 
 For fully reproducible product releases, Cargo.lock will record the resolved
