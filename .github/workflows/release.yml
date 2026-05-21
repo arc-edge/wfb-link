@@ -1,0 +1,192 @@
+name: Release Assets
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to package"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  ensure-release:
+    name: Ensure GitHub release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+      - name: Ensure release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            exit 0
+          fi
+
+          notes_file="docs/releases/${RELEASE_TAG}.md"
+          if [[ -f "${notes_file}" ]]; then
+            gh release create "${RELEASE_TAG}" \
+              --title "wfb-link ${RELEASE_TAG}" \
+              --notes-file "${notes_file}"
+          else
+            gh release create "${RELEASE_TAG}" \
+              --title "wfb-link ${RELEASE_TAG}" \
+              --generate-notes
+          fi
+
+  macos-binaries:
+    name: macOS arm64 binaries
+    needs: ensure-release
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install native dependencies
+        run: brew install libusb
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-cargo-
+
+      - name: Build binaries
+        run: |
+          cargo build --release --locked \
+            -p wfb-radio-service \
+            -p wfb-radio-diag \
+            -p wfb-tun \
+            --bins
+
+      - name: Package binaries
+        run: |
+          set -euo pipefail
+          platform="macos-arm64"
+          package="wfb-link-${RELEASE_TAG}-${platform}"
+          dist="target/release-assets"
+          root="${dist}/${package}"
+
+          rm -rf "${root}"
+          mkdir -p "${root}/bin"
+          cp target/release/wfb-radio-service "${root}/bin/"
+          cp target/release/wfb-radio-diag "${root}/bin/"
+          cp target/release/wfb-tun-macos "${root}/bin/"
+          cp README.md LICENSE "${root}/"
+          if [[ -f "docs/releases/${RELEASE_TAG}.md" ]]; then
+            cp "docs/releases/${RELEASE_TAG}.md" "${root}/RELEASE_NOTES.md"
+          fi
+
+          cat > "${root}/MANIFEST.txt" <<EOF
+          wfb-link ${RELEASE_TAG}
+          target: ${platform}
+          commit: ${GITHUB_SHA}
+
+          binaries:
+          - bin/wfb-radio-service
+          - bin/wfb-radio-diag
+          - bin/wfb-tun-macos
+          EOF
+
+          tar -czf "${dist}/${package}.tar.gz" -C "${dist}" "${package}"
+          (cd "${dist}" && shasum -a 256 "${package}.tar.gz" > "${package}.tar.gz.sha256")
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${RELEASE_TAG}" \
+            "target/release-assets/wfb-link-${RELEASE_TAG}-macos-arm64.tar.gz" \
+            "target/release-assets/wfb-link-${RELEASE_TAG}-macos-arm64.tar.gz.sha256" \
+            --clobber
+
+  android-sdk:
+    name: Android SDK AAR
+    needs: ensure-release
+    runs-on: macos-14
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-release-android-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-android-cargo-
+            ${{ runner.os }}-android-cargo-
+            ${{ runner.os }}-cargo-
+
+      - name: Build Android SDK AAR
+        run: scripts/build-android-sdk-aar.sh
+
+      - name: Package Android SDK AAR
+        run: |
+          set -euo pipefail
+          dist="target/release-assets"
+          mkdir -p "${dist}"
+          asset="wfb-link-android-sdk-${RELEASE_TAG}.aar"
+          cp target/android-sdk-aar/wfb-link-android-sdk-debug.aar "${dist}/${asset}"
+          (cd "${dist}" && shasum -a 256 "${asset}" > "${asset}.sha256")
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${RELEASE_TAG}" \
+            "target/release-assets/wfb-link-android-sdk-${RELEASE_TAG}.aar" \
+            "target/release-assets/wfb-link-android-sdk-${RELEASE_TAG}.aar.sha256" \
+            --clobber
