@@ -301,8 +301,9 @@ for aggregate and per-stream RX signal quality.
   production init, apply monitor opmode, parse RX frames, submit TX frames, and
   run an intent-gated managed raw-application stream smoke with packaged
   Android `wfb_tx`/`wfb_rx` helpers. Short-range Pixel 7 Pro validation has
-  passed against the Linux peer. Product apps still own permission UX,
-  foreground-service policy, helper/key packaging, and release artifact
+  passed against the Linux peer. Release AARs bundle the Android helper
+  executables for managed streams; product apps still own permission UX,
+  foreground-service policy, key/init asset provisioning, and release artifact
   promotion.
 - `ManagedWfbStreamsBackend` is the first managed raw-application multi-stream
   path. It can now include one optional managed tunnel. Required helper exits

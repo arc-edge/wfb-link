@@ -237,7 +237,9 @@ Current managed-stream limitations:
   degrade only the named stream and appear in `degraded_streams`.
 - A combined managed-stream plus tunnel bench gate still needs to be added.
   Until then, validate each product profile against a receiver before field use.
-- Helper binaries and the `gs.key` are product release artifacts.
+- Android release AARs bundle managed-stream WFB helper executables. Native
+  helper binaries and the `gs.key` remain product release/provisioning
+  artifacts.
 - The API owns stream supervision, not stream semantics. Product code still
   decides which UDP port is video, telemetry, or control.
 - Receiver-backed adoption gates should be run before depending on a new
