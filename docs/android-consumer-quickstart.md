@@ -56,7 +56,8 @@ The product app needs USB host, network, and foreground-service declarations:
 
 Use `android/sdk-gradle-consumer` as the compile-checked reference. In
 particular, mirror `WfbLinkForegroundService` rather than putting the session
-inside an Activity.
+inside an Activity. See [Android Product App Guide](android-product-app-guide.md)
+for the USB permission controller and foreground-service lifecycle examples.
 
 ## Required Assets
 
@@ -71,6 +72,11 @@ storage and pass their paths to `WfbManagedStreamsConfig`:
 
 The phone-side `gs.key` must match the Linux peer's `drone.key`. A stale key
 usually appears as decrypt failures even when RF counters look active.
+
+The init files come from external RTL8812AU driver sources; this repository does
+not vendor them. See [Android Product App Guide](android-product-app-guide.md)
+for the current source/provisioning commands, key guidance, and the
+`WfbLinkAssetProvisioner` example.
 
 ## Session Shape
 
@@ -201,8 +207,8 @@ service.
   multiplexing is not implemented yet.
 - Stop requests are cooperative; use bounded `durationMs` until force-stop is
   implemented at the native runtime layer.
-- AAR publishing is not automated yet. Build/copy locally for first
-  integration, then move to release-attached AAR or Maven publication.
+- GitHub release AARs are available for tagged releases. Maven publication is
+  not implemented yet.
 
 ## Validation Before Merge
 
