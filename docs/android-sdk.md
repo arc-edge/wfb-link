@@ -1,8 +1,9 @@
 # Android SDK Integration
 
 The Android SDK is the product-facing wrapper around the Android USBHost radio
-path. It packages Java API classes, the Rust JNI library, and optionally the
-Android arm64 WFB-NG helper executables into a local AAR.
+path. It packages Java API classes, the Rust JNI library, and Android arm64
+WFB-NG helper executables into release AARs. Local AAR builds can omit helper
+executables for compile-only checks.
 
 For downstream app integration, start with
 [Android Consumer Quickstart](android-consumer-quickstart.md). This page keeps
@@ -265,7 +266,8 @@ hardware setup and run checklist we use before product integration tests.
 
 ## Current Limitations
 
-- Local AAR only. Maven/registry publishing is intentionally deferred.
+- GitHub release or local-file AAR only. Maven/registry publishing is
+  intentionally deferred.
 - Android arm64 only.
 - Caller-owned foreground service, lifecycle, assets, keys, and USB permission.
 - Caller-owned raw application UDP. The SDK owns WFB helper processes and the

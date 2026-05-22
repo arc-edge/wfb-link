@@ -33,10 +33,10 @@ dependencies {
 }
 ```
 
-Release automation should eventually attach the AAR to each GitHub release, or
-publish it to a Maven-compatible package repository. Until that exists, pin the
-wfb-link Git commit used to build the local AAR and keep the binary under the
-product branch/release artifact being tested.
+GitHub releases attach versioned AARs for product consumption. For unreleased
+or test builds, pin the wfb-link Git commit used to build the local AAR and keep
+the binary under the product branch/release artifact being tested. Maven or
+registry publication is intentionally deferred.
 
 ## App Manifest
 
@@ -87,7 +87,8 @@ The product app owns:
 WFB Link owns:
 
 - RTL8812AU init/RX/TX over Android USBHost.
-- `wfb_tx` and `wfb_rx` helper supervision when the AAR includes helpers.
+- Bundled `wfb_tx` and `wfb_rx` helper supervision for release AARs and local
+  AARs built with `INCLUDE_ANDROID_WFB_HELPERS=1`.
 - WFB helper-to-radio UDP wiring.
 - Runtime health/result reporting.
 
