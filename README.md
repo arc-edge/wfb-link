@@ -271,8 +271,10 @@ INCLUDE_ANDROID_WFB_HELPERS=1 scripts/build-android-sdk-aar.sh
 scripts/build-android-sdk-consumer-smoke.sh
 ```
 
-See [Android SDK integration](docs/android-sdk.md) for manifest, USB handoff,
-asset/key provisioning, threading, and current Android limitations.
+See [Android SDK integration](docs/android-sdk.md) and
+[Android Product App Guide](docs/android-product-app-guide.md) for manifest, USB
+handoff, init/key asset provisioning, USB permission, foreground-service
+lifecycle, threading, and current Android limitations.
 
 For Rust integration from another repository, pin the current baseline tag:
 
@@ -324,6 +326,7 @@ for aggregate and per-stream RX signal quality.
 - [Cross-platform link interface](docs/cross-platform-link-interface.md)
 - [Product integration](docs/product-integration.md)
 - [Service config reference](docs/service-config-reference.md)
+- [Android product app guide](docs/android-product-app-guide.md)
 - [Android USBHost backend](docs/android-usbhost.md)
 - [Runtime boundary](docs/runtime-boundary.md)
 - [Tunnel recovery and loaded profile](docs/wfb-ng-tunnel-recovery.md)

@@ -321,7 +321,9 @@ cooperative stop request, and final `WfbManagedStreamsResult` counters. Typed
 `WfbLinkException` codes cover Java-side validation failures; native runtime
 failures return structured result codes instead of smoke integer return values.
 The Gradle consumer sample includes a foreground service that owns the SDK
-session plus raw application UDP sockets. Product UI can render
+session plus raw application UDP sockets. See
+[Android Product App Guide](android-product-app-guide.md) for init asset
+sourcing, USB permission, and foreground-service examples. Product UI can render
 `WfbManagedStreamsStatus.summaryLabel()` while running and use
 `WfbManagedStreamsResult.isProductionHealthy()` as the completion gate.
 

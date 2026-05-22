@@ -7,7 +7,9 @@ executables for compile-only checks.
 
 For downstream app integration, start with
 [Android Consumer Quickstart](android-consumer-quickstart.md). This page keeps
-the fuller API and validation reference.
+the fuller API and validation reference. Use
+[Android Product App Guide](android-product-app-guide.md) for init asset
+sourcing/provisioning, USB permission, and foreground-service lifecycle examples.
 
 ## Build
 
@@ -73,7 +75,9 @@ app-readable paths before starting a session. The `gs.key` must match the
 peer's current `drone.key`; a stale phone-side key presents as symmetric
 `Unable to decrypt session key` errors even when RF TX/RX counters look healthy.
 The SDK does not manage app storage, foreground service policy, or USB
-permission UX.
+permission UX. The Gradle sample includes `WfbLinkAssetProvisioner`,
+`WfbLinkUsbPermissionController`, and `WfbLinkForegroundService` as
+compile-checked product-side examples.
 Run live sessions from a foreground service or equivalent app-owned foreground
 execution context. Android can block even loopback UDP for an app UID that has
 fallen into doze/background policy, which presents as `SocketException:
