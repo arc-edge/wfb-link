@@ -248,6 +248,9 @@ pub fn build_tx_packet(
     opts: TxOptions,
 ) -> Result<Vec<u8>, Rtl8812auTxError> {
     validate_ieee80211_frame(frame)?;
+    let shimmed_frame = wfb_management_tx_shim(frame);
+    let frame = shimmed_frame.as_deref().unwrap_or(frame);
+
     if !channel.supports_bandwidth(opts.bandwidth) {
         return Err(Rtl8812auTxError::UnsupportedBandwidth {
             channel: channel.number,
@@ -347,6 +350,27 @@ pub fn build_tx_packet(
     packet[TX_DESC_SIZE..TX_DESC_SIZE + frame.len()].copy_from_slice(frame);
 
     Ok(packet)
+}
+
+fn wfb_management_tx_shim(frame: &[u8]) -> Option<Vec<u8>> {
+    if !is_wfb_data_frame(frame) {
+        return None;
+    }
+
+    // macOS RTL8812AU data frames are accepted by USB but do not appear OTA.
+    // WFB-ng RX ignores frame-control and strips the fixed 24-byte header, so
+    // preserve the WFB MAC fields and payload while using a radiated mgmt type.
+    let mut shimmed = frame.to_vec();
+    shimmed[0] = 0x40;
+    shimmed[1] = 0x00;
+    Some(shimmed)
+}
+
+fn is_wfb_data_frame(frame: &[u8]) -> bool {
+    frame.len() >= 24
+        && (frame[0] & 0x0c) == 0x08
+        && frame[10..12] == *b"WB"
+        && frame[16..18] == *b"WB"
 }
 
 fn tx_data_secondary_channel(
@@ -1014,6 +1038,34 @@ mod tests {
     }
 
     #[test]
+    fn tx_packet_shims_wfb_data_frame_to_management_frame() {
+        let frame = sample_wfb_data_frame();
+        let channel = Channel::from_number(36).expect("channel 36");
+        let packet = build_tx_packet(&frame, channel, TxOptions::default()).expect("tx packet");
+        let tx_frame = &packet[TX_DESC_SIZE..TX_DESC_SIZE + frame.len()];
+
+        assert_eq!(tx_frame[0], 0x40);
+        assert_eq!(tx_frame[1], 0x00);
+        assert_eq!(&tx_frame[2..], &frame[2..]);
+        assert_eq!(packet[0x05], QSLT_MGNT);
+        assert_eq!(packet[0x0a] & 0x01, 0x00);
+    }
+
+    #[test]
+    fn tx_packet_does_not_shim_non_wfb_data_frame() {
+        let frame = sample_data_frame();
+        let channel = Channel::from_number(36).expect("channel 36");
+        let packet = build_tx_packet(&frame, channel, TxOptions::default()).expect("tx packet");
+
+        assert_eq!(
+            &packet[TX_DESC_SIZE..TX_DESC_SIZE + frame.len()],
+            frame.as_slice()
+        );
+        assert_eq!(packet[0x05], QSLT_BE);
+        assert_eq!(packet[0x0a] & 0x01, 0x01);
+    }
+
+    #[test]
     fn tx_packet_rejects_short_frame() {
         let channel = Channel::from_number(1).expect("channel 1");
         let error = build_tx_packet(&[0; 9], channel, TxOptions::default()).expect_err("short");
@@ -1479,6 +1531,13 @@ mod tests {
     }
 
     fn sample_data_frame() -> Vec<u8> {
+        vec![
+            0x08, 0x01, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x11, 0x22, 0x33,
+            0x44, 0x55, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10, 0x00,
+        ]
+    }
+
+    fn sample_wfb_data_frame() -> Vec<u8> {
         vec![
             0x08, 0x01, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x57, 0x42, 0x00, 0x00,
             0x01, 0x23, 0x57, 0x42, 0x00, 0x00, 0x01, 0x23, 0x10, 0x00,
