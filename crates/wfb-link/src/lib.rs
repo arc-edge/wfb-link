@@ -2054,6 +2054,7 @@ pub struct ManagedWfbStreamsHandle {
     radio_endpoints: LinkEndpoints,
     radio_handle: UserspaceRadioHandle,
     children: Mutex<Vec<ManagedChild>>,
+    pending_children: Mutex<Vec<PendingManagedChild>>,
     artifact_dir: PathBuf,
     stream_reports: Vec<ManagedWfbStreamReport>,
     tunnel_report: Option<ManagedWfbTunnelRuntimeReport>,
@@ -2088,9 +2089,18 @@ impl ManagedWfbStreamsHandle {
 
         let mut radio = config.radio.clone();
         apply_managed_wfb_streams_to_radio(&mut radio, &radio_endpoints, &mappings);
+        radio
+            .runtime_config
+            .ready_file
+            .get_or_insert_with(|| config.artifact_dir.join("managed-radio-ready.json"));
+        radio
+            .runtime_config
+            .health_file
+            .get_or_insert_with(|| config.artifact_dir.join("managed-radio-health.json"));
         let radio_handle = UserspaceRadioHandle::start(radio)?;
 
         let mut children = Vec::new();
+        let mut pending_children = Vec::new();
         let mut startup_degradations = Vec::new();
         for (stream, mapping) in config
             .streams
@@ -2098,12 +2108,11 @@ impl ManagedWfbStreamsHandle {
             .zip(mappings.iter().take(managed_stream_count))
         {
             match stream.direction {
-                LinkDirection::Tx => children.push(spawn_logged_stream(
+                LinkDirection::Tx => pending_children.push(pending_logged_stream(
                     stream,
                     format!("wfb-tx-{}", stream.name),
                     managed_wfb_tx_command(&config, stream, mapping),
-                    &config.artifact_dir,
-                )?),
+                )),
                 LinkDirection::Rx => children.push(spawn_logged_stream(
                     stream,
                     format!("wfb-rx-{}", stream.name),
@@ -2175,12 +2184,35 @@ impl ManagedWfbStreamsHandle {
             radio_endpoints,
             radio_handle,
             children: Mutex::new(children),
+            pending_children: Mutex::new(pending_children),
             artifact_dir: config.artifact_dir,
             stream_reports,
             tunnel_report,
             startup_degradations,
             startup_settle: config.startup_settle,
         })
+    }
+
+    fn spawn_pending_children(&self) -> Result<()> {
+        let pending = {
+            let mut pending = self
+                .pending_children
+                .lock()
+                .map_err(|_| LinkError::ChildLockPoisoned)?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            pending.drain(..).collect::<Vec<_>>()
+        };
+
+        let mut children = self
+            .children
+            .lock()
+            .map_err(|_| LinkError::ChildLockPoisoned)?;
+        for pending_child in pending {
+            children.push(pending_child.spawn(&self.artifact_dir)?);
+        }
+        Ok(())
     }
 
     fn child_reports(&self) -> Result<Vec<ChildProcessReport>> {
@@ -2303,6 +2335,10 @@ impl LinkHandle for ManagedWfbStreamsHandle {
             }
             match self.radio_handle.wait_ready(remaining) {
                 Ok(ready) => {
+                    if let Err(error) = self.spawn_pending_children() {
+                        self.shutdown_after_startup_error();
+                        return Err(error);
+                    }
                     if !self.startup_settle.is_zero() {
                         thread::sleep(self.startup_settle);
                     }
@@ -2620,6 +2656,26 @@ struct ManagedChild {
     terminated_by_owner: bool,
 }
 
+#[derive(Debug)]
+struct PendingManagedChild {
+    name: String,
+    stream_name: Option<String>,
+    criticality: StreamCriticality,
+    command: Command,
+}
+
+impl PendingManagedChild {
+    fn spawn(self, artifact_dir: &Path) -> Result<ManagedChild> {
+        spawn_logged_with_attribution(
+            self.stream_name,
+            self.criticality,
+            self.name,
+            self.command,
+            artifact_dir,
+        )
+    }
+}
+
 impl ManagedChild {
     fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
         if let Some(status) = self.status {
@@ -2739,6 +2795,28 @@ fn spawn_logged_stream(
         command,
         artifact_dir,
     )
+}
+
+fn pending_logged_stream(
+    stream: &ManagedWfbStreamConfig,
+    label: impl Into<String>,
+    command: Command,
+) -> PendingManagedChild {
+    pending_logged_with_attribution(Some(stream.name.clone()), stream.criticality, label, command)
+}
+
+fn pending_logged_with_attribution(
+    stream_name: Option<String>,
+    criticality: StreamCriticality,
+    label: impl Into<String>,
+    command: Command,
+) -> PendingManagedChild {
+    PendingManagedChild {
+        name: label.into(),
+        stream_name,
+        criticality,
+        command,
+    }
 }
 
 fn spawn_logged_with_attribution(
@@ -4245,6 +4323,35 @@ mod tests {
         assert_eq!(report.status.as_deref(), Some("exit:7"));
         assert!(report.degraded);
         assert_eq!(report.degradation_reason, Some(degradation.reason));
+        fs::remove_dir_all(artifact_dir).ok();
+    }
+
+    #[test]
+    fn pending_stream_child_spawns_lazily_with_attribution() {
+        let artifact_dir = unique_runtime_artifact_path("test-pending-managed-child-artifacts");
+        fs::create_dir_all(&artifact_dir).expect("artifact dir");
+        let stream =
+            ManagedWfbStreamConfig::tx("control-up", 6, "127.0.0.1:5606".parse().unwrap())
+                .with_criticality(StreamCriticality::BestEffort);
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("exit 0");
+
+        let pending = pending_logged_stream(&stream, "wfb-tx-control-up", command);
+        let stdout_log = artifact_dir.join("wfb-tx-control-up.stdout.log");
+        assert!(!stdout_log.exists());
+
+        let mut child = pending.spawn(&artifact_dir).expect("spawn pending child");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().expect("poll child").is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let report = child.report().expect("child report");
+
+        assert_eq!(report.name, "wfb-tx-control-up");
+        assert_eq!(report.stream_name.as_deref(), Some("control-up"));
+        assert_eq!(report.criticality, StreamCriticality::BestEffort);
+        assert_eq!(report.status.as_deref(), Some("exit:0"));
+        assert!(stdout_log.exists());
         fs::remove_dir_all(artifact_dir).ok();
     }
 
