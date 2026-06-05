@@ -10,8 +10,8 @@ pub use config::{BridgeConfig, SocketConfig};
 pub use counters::{BridgeCounters, RxCounters, TxCounters};
 pub use forward::{WfbForwardHeader, RX_ANT_MAX};
 pub use frame::{
-    build_wfb_data_header, extract_wfb_payload, WfbChannelId, WfbFrameError,
-    WFB_IEEE80211_HEADER_LEN,
+    build_wfb_action_frame, build_wfb_data_header, extract_wfb_payload, WfbChannelId,
+    WfbFrameError, WFB_IEEE80211_HEADER_LEN,
 };
 pub use radiotap::{parse_wfb_radiotap_tx, ParsedRadiotapTx, RadiotapError};
 pub use rx::{

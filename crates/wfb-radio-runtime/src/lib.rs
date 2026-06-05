@@ -31,8 +31,8 @@ use radio_core::{
 };
 use serde::{Deserialize, Serialize};
 use wfb_bridge::{
-    build_rx_forward_datagram, parse_tx_datagram, RadiotapError, RxCounters, RxForwardConfig,
-    TxCounters, TxDatagramError, WfbChannelId,
+    build_rx_forward_datagram, build_wfb_action_frame, parse_tx_datagram, RadiotapError,
+    RxCounters, RxForwardConfig, TxCounters, TxDatagramError, WfbChannelId,
 };
 
 #[cfg(target_os = "macos")]
@@ -58,6 +58,10 @@ pub const PRODUCTION_TX_SOCKET_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
 pub const PRODUCTION_TX_RECEIVE_TIMEOUT: Duration = Duration::from_millis(100);
 pub const RUNTIME_RX_SIGNAL_STALE_AFTER_MS: u64 = 3_000;
 pub const PRODUCTION_RUNTIME_HEALTH_SNAPSHOT_INTERVAL_MS: u64 = 1_000;
+pub const PRODUCTION_TX_PRIORITY_QUEUE_CAPACITY: usize = 1024;
+pub const PRODUCTION_TX_NORMAL_QUEUE_CAPACITY: usize = 256;
+const PRODUCTION_TX_PRIORITY_RADIO_PORTS_ENV: &str = "ARC_WFB_TX_PRIORITY_RADIO_PORTS";
+const DEFAULT_PRODUCTION_TX_PRIORITY_RADIO_PORTS: &[u8] = &[2];
 const WFB_OBSERVED_HEADER_LEN: usize = 24;
 const WFB_OBSERVED_MAC_PREFIX: [u8; 2] = [0x57, 0x42];
 const WFB_OBSERVED_SRC_MAC_PREFIX_OFFSET: usize = 10;
@@ -1123,6 +1127,8 @@ pub struct RuntimeFlowTxTelemetry {
     pub ingress_bytes_received: u64,
     pub ingress_queue_send_failed: u64,
     pub ingress_pending_datagrams: u64,
+    pub last_ingress_rx_unix_ms: Option<u64>,
+    pub last_priority_ingress_rx_unix_ms: Option<u64>,
     pub datagrams_received: u64,
     pub submitted_frames: u64,
     pub failed_submissions: u64,
@@ -1131,6 +1137,8 @@ pub struct RuntimeFlowTxTelemetry {
     pub wfb_channel_observations: Vec<RuntimeWfbChannelObservation>,
     pub tx_binds: Vec<RuntimeTxBindTelemetry>,
     pub last_submit_unix_ms: Option<u64>,
+    pub last_ingress_to_submit_ms: Option<u64>,
+    pub last_submit_duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1646,6 +1654,8 @@ pub struct ProductionRuntimeTxIngressTelemetry {
     pub datagrams_received: u64,
     pub bytes_received: u64,
     pub queue_send_failed: u64,
+    pub last_datagram_rx_unix_ms: Option<u64>,
+    pub last_priority_datagram_rx_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -1653,6 +1663,8 @@ struct ProductionRuntimeTxIngressSharedCounters {
     datagrams_received: AtomicU64,
     bytes_received: AtomicU64,
     queue_send_failed: AtomicU64,
+    last_datagram_rx_ms: AtomicU64,
+    last_priority_datagram_rx_ms: AtomicU64,
 }
 
 impl ProductionRuntimeTxIngressSharedCounters {
@@ -1661,6 +1673,12 @@ impl ProductionRuntimeTxIngressSharedCounters {
             datagrams_received: self.datagrams_received.load(Ordering::Relaxed),
             bytes_received: self.bytes_received.load(Ordering::Relaxed),
             queue_send_failed: self.queue_send_failed.load(Ordering::Relaxed),
+            last_datagram_rx_unix_ms: nonzero_unix_ms(
+                self.last_datagram_rx_ms.load(Ordering::Relaxed),
+            ),
+            last_priority_datagram_rx_unix_ms: nonzero_unix_ms(
+                self.last_priority_datagram_rx_ms.load(Ordering::Relaxed),
+            ),
         }
     }
 }
@@ -1670,10 +1688,12 @@ pub struct ProductionRuntimeQueuedDatagram {
     pub report_index: usize,
     pub peer: SocketAddr,
     pub data: Vec<u8>,
+    pub received_unix_ms: u64,
 }
 
 #[derive(Debug)]
 pub struct ProductionRuntimeTxIngressReceiver {
+    pub priority_receiver: mpsc::Receiver<ProductionRuntimeQueuedDatagram>,
     pub receiver: mpsc::Receiver<ProductionRuntimeQueuedDatagram>,
     stop: Arc<AtomicBool>,
     counters: Arc<ProductionRuntimeTxIngressSharedCounters>,
@@ -1692,6 +1712,21 @@ impl Drop for ProductionRuntimeTxIngressReceiver {
 impl ProductionRuntimeTxIngressReceiver {
     pub fn telemetry(&self) -> ProductionRuntimeTxIngressTelemetry {
         self.counters.snapshot()
+    }
+
+    pub fn try_recv_prioritized(
+        &self,
+    ) -> Result<ProductionRuntimeQueuedDatagram, mpsc::TryRecvError> {
+        match self.priority_receiver.try_recv() {
+            Ok(queued) => Ok(queued),
+            Err(mpsc::TryRecvError::Empty) => self.receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected) => match self.receiver.try_recv() {
+                Ok(queued) => Ok(queued),
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(mpsc::TryRecvError::Disconnected)
+                }
+            },
+        }
     }
 }
 
@@ -1736,10 +1771,13 @@ pub fn spawn_production_tx_ingress_receivers(
     sockets: Vec<ProductionRuntimeTxIngressSocket>,
     receive_timeout: Duration,
 ) -> Result<ProductionRuntimeTxIngressReceiver, RuntimeRadioError> {
-    let (sender, receiver) = mpsc::channel();
+    let (priority_sender, priority_receiver) =
+        mpsc::sync_channel(PRODUCTION_TX_PRIORITY_QUEUE_CAPACITY);
+    let (sender, receiver) = mpsc::sync_channel(PRODUCTION_TX_NORMAL_QUEUE_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(ProductionRuntimeTxIngressSharedCounters::default());
     let mut handles = Vec::with_capacity(sockets.len());
+    let priority_radio_ports = Arc::new(production_tx_priority_radio_ports());
 
     for tx_socket in sockets {
         let bind_addr = tx_socket.bind_addr;
@@ -1752,26 +1790,53 @@ pub fn spawn_production_tx_ingress_receivers(
                     format!("failed to configure {bind_addr} receive timeout: {error}"),
                 )
             })?;
+        let priority_sender = priority_sender.clone();
         let sender = sender.clone();
         let stop = Arc::clone(&stop);
         let counters = Arc::clone(&counters);
+        let priority_radio_ports = Arc::clone(&priority_radio_ports);
         let handle = thread::spawn(move || {
             let mut buf = vec![0u8; u16::MAX as usize];
             while !stop.load(Ordering::Relaxed) {
                 match tx_socket.socket.recv_from(&mut buf) {
                     Ok((len, peer)) => {
+                        let received_unix_ms = runtime_unix_ms();
                         counters.datagrams_received.fetch_add(1, Ordering::Relaxed);
                         counters
                             .bytes_received
                             .fetch_add(len as u64, Ordering::Relaxed);
+                        counters
+                            .last_datagram_rx_ms
+                            .store(received_unix_ms, Ordering::Relaxed);
                         let queued = ProductionRuntimeQueuedDatagram {
                             report_index: tx_socket.report_index,
                             peer,
                             data: buf[..len].to_vec(),
+                            received_unix_ms,
                         };
-                        if sender.send(queued).is_err() {
-                            counters.queue_send_failed.fetch_add(1, Ordering::Relaxed);
-                            break;
+                        let is_priority = production_tx_datagram_matches_priority_ports(
+                            &queued.data,
+                            priority_radio_ports.as_slice(),
+                        );
+                        if is_priority {
+                            counters
+                                .last_priority_datagram_rx_ms
+                                .store(received_unix_ms, Ordering::Relaxed);
+                        }
+                        let send_result = if is_priority {
+                            priority_sender.try_send(queued)
+                        } else {
+                            sender.try_send(queued)
+                        };
+                        match send_result {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                counters.queue_send_failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                counters.queue_send_failed.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
                         }
                     }
                     Err(error)
@@ -1788,14 +1853,52 @@ pub fn spawn_production_tx_ingress_receivers(
         });
         handles.push(handle);
     }
+    drop(priority_sender);
     drop(sender);
 
     Ok(ProductionRuntimeTxIngressReceiver {
+        priority_receiver,
         receiver,
         stop,
         counters,
         handles,
     })
+}
+
+fn production_tx_priority_radio_ports() -> Vec<u8> {
+    let Ok(value) = std::env::var(PRODUCTION_TX_PRIORITY_RADIO_PORTS_ENV) else {
+        return DEFAULT_PRODUCTION_TX_PRIORITY_RADIO_PORTS.to_vec();
+    };
+    value
+        .split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            let parsed = part
+                .strip_prefix("0x")
+                .or_else(|| part.strip_prefix("0X"))
+                .map(|hex| u8::from_str_radix(hex, 16))
+                .unwrap_or_else(|| part.parse());
+            parsed.ok()
+        })
+        .collect()
+}
+
+fn production_tx_datagram_matches_priority_ports(datagram: &[u8], priority_ports: &[u8]) -> bool {
+    if priority_ports.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = parse_tx_datagram(datagram) else {
+        return false;
+    };
+    runtime_wfb_channel_observation(parsed.ieee80211_frame)
+        .is_some_and(|observation| priority_ports.contains(&observation.destination_radio_port))
+}
+
+fn nonzero_unix_ms(value: u64) -> Option<u64> {
+    (value != 0).then_some(value)
 }
 
 #[cfg(unix)]
@@ -1991,10 +2094,57 @@ where
             while (unlimited_datagrams || tx_datagrams_processed < config.max_datagrams)
                 && tx_burst_count < config.tx_burst_limit
             {
+                let mut tx_now = std::time::Instant::now();
+                if let Some(deadline) = deadline {
+                    if tx_now >= deadline {
+                        return Ok(ProductionRuntimeBridgeLoopOutcome {
+                            stop_reason: ProductionRuntimeBridgeLoopStopReason::DurationElapsed,
+                            tx_datagrams_processed,
+                            iterations,
+                            tx_polls,
+                            rx_polls,
+                            airtime_tx_allowed_iterations,
+                            airtime_tx_gated_iterations,
+                        });
+                    }
+                }
+                if !config
+                    .airtime_schedule
+                    .tx_allowed_at_elapsed(tx_now.saturating_duration_since(started))
+                {
+                    break;
+                }
                 if let Some(last_tx_processed_at) = last_tx_processed_at {
-                    let elapsed_since_tx = now.saturating_duration_since(last_tx_processed_at);
+                    let elapsed_since_tx = tx_now.saturating_duration_since(last_tx_processed_at);
                     if elapsed_since_tx < config.tx_min_interval {
-                        break;
+                        let wait = config.tx_min_interval - elapsed_since_tx;
+                        if let Some(deadline) = deadline {
+                            if deadline.saturating_duration_since(tx_now) <= wait {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(wait);
+                        tx_now = std::time::Instant::now();
+                        if let Some(deadline) = deadline {
+                            if tx_now >= deadline {
+                                return Ok(ProductionRuntimeBridgeLoopOutcome {
+                                    stop_reason:
+                                        ProductionRuntimeBridgeLoopStopReason::DurationElapsed,
+                                    tx_datagrams_processed,
+                                    iterations,
+                                    tx_polls,
+                                    rx_polls,
+                                    airtime_tx_allowed_iterations,
+                                    airtime_tx_gated_iterations,
+                                });
+                            }
+                        }
+                        if !config
+                            .airtime_schedule
+                            .tx_allowed_at_elapsed(tx_now.saturating_duration_since(started))
+                        {
+                            break;
+                        }
                     }
                 }
                 tx_polls = tx_polls.saturating_add(1);
@@ -2122,6 +2272,10 @@ pub struct ProductionRuntimeBridgeTxConfig {
 pub struct ProductionRuntimeBridgeTxDatagramMetadata {
     pub peer: SocketAddr,
     pub datagram_len: usize,
+    pub ingress_rx_unix_ms: u64,
+    pub submit_unix_ms: u64,
+    pub ingress_to_submit_ms: u64,
+    pub submit_duration_ms: u64,
     pub fwmark: u32,
     pub radiotap_len: usize,
     pub frame_len: usize,
@@ -2260,8 +2414,29 @@ where
         config.channel_bandwidth,
         parsed.tx_options,
     );
-    let frame_bytes = parsed.ieee80211_frame.len() as u64;
-    let packet = match build_tx_packet(parsed.ieee80211_frame, config.channel, tx_options) {
+    let action_frame: Vec<u8>;
+    let tx_frame = if production_action_carrier_enabled() {
+        action_frame = match build_wfb_action_frame(parsed.ieee80211_frame) {
+            Ok(frame) => frame,
+            Err(_) => {
+                bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
+                bridge_counters.dropped = bridge_counters.dropped.saturating_add(1);
+                bridge_counters.malformed = bridge_counters.malformed.saturating_add(1);
+                return Ok(ProductionRuntimeBridgeTxOutcome {
+                    metadata: None,
+                    datagram_bytes,
+                    frame_bytes: parsed.ieee80211_frame.len() as u64,
+                    bridge_counters: bridge_counters.clone(),
+                    submit_counters: submit_counters.clone(),
+                });
+            }
+        };
+        action_frame.as_slice()
+    } else {
+        parsed.ieee80211_frame
+    };
+    let frame_bytes = tx_frame.len() as u64;
+    let packet = match build_tx_packet(tx_frame, config.channel, tx_options) {
         Ok(packet) => packet,
         Err(_) => {
             bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
@@ -2276,26 +2451,29 @@ where
             });
         }
     };
+    let submit_started_unix_ms = runtime_unix_ms();
+    let submit_result =
+        session.submit_80211_frame(tx_frame, config.channel, tx_options, submit_counters);
+    let submit_finished_unix_ms = runtime_unix_ms();
     let metadata = ProductionRuntimeBridgeTxDatagramMetadata {
         peer: queued.peer,
         datagram_len: datagram.len(),
+        ingress_rx_unix_ms: queued.received_unix_ms,
+        submit_unix_ms: submit_finished_unix_ms,
+        ingress_to_submit_ms: submit_started_unix_ms.saturating_sub(queued.received_unix_ms),
+        submit_duration_ms: submit_finished_unix_ms.saturating_sub(submit_started_unix_ms),
         fwmark: parsed.fwmark,
         radiotap_len: parsed.radiotap_len,
-        frame_len: parsed.ieee80211_frame.len(),
+        frame_len: tx_frame.len(),
         packet_len: packet.len(),
         tx_descriptor_preview_hex: encode_runtime_hex(&packet[..TX_DESC_SIZE.min(packet.len())]),
-        wfb_channel_observation: runtime_wfb_channel_observation(parsed.ieee80211_frame),
+        wfb_channel_observation: runtime_wfb_channel_observation(tx_frame),
         tx_profile: config.overrides.tx_profile,
         tx_options,
     };
 
     bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
-    match session.submit_80211_frame(
-        parsed.ieee80211_frame,
-        config.channel,
-        tx_options,
-        submit_counters,
-    ) {
+    match submit_result {
         Ok(_) => {
             bridge_counters.injected = bridge_counters.injected.saturating_add(1);
             Ok(ProductionRuntimeBridgeTxOutcome {
@@ -2319,6 +2497,16 @@ where
             })
         }
     }
+}
+
+fn production_action_carrier_enabled() -> bool {
+    matches!(
+        std::env::var("ARC_WFB_TX_CARRIER")
+            .ok()
+            .as_deref()
+            .map(|value| value.trim()),
+        Some("action" | "vendor-action" | "vendor_action")
+    )
 }
 
 fn is_unsupported_runtime_radiotap(error: &TxDatagramError) -> bool {
@@ -7002,94 +7190,96 @@ where
         },
         |step| -> Result<ProductionRuntimeBridgeLoopStepOutcome, RuntimeRadioError> {
             match step {
-                ProductionRuntimeBridgeLoopStep::TryTx => match tx_receiver.receiver.try_recv() {
-                    Ok(queued) => {
-                        tx.datagrams_received = tx.datagrams_received.saturating_add(1);
-                        apply_production_runtime_tx_bind_datagram(&mut tx, queued.report_index);
-                        let tx_result = {
-                            let mut session = session_cell.borrow_mut();
-                            handle_production_bridge_tx_datagram(
-                                &mut **session,
-                                &queued,
-                                ProductionRuntimeBridgeTxConfig {
-                                    channel: config.channel,
-                                    channel_bandwidth: config.bandwidth,
-                                    overrides: ProductionRuntimeBridgeTxOverrides::default(),
-                                },
-                                &mut bridge_counters,
-                                &mut submit_counters,
-                            )
-                        };
-                        match tx_result {
-                            Ok(outcome) => {
-                                apply_production_runtime_tx_bind_outcome(
-                                    &mut tx,
-                                    queued.report_index,
-                                    outcome.metadata.is_some(),
-                                    false,
-                                    outcome.metadata.is_none(),
-                                );
-                                observe_production_runtime_tx_metadata(
-                                    &mut tx,
-                                    outcome.metadata.as_ref(),
-                                );
-                                bridge_counters = outcome.bridge_counters;
-                                submit_counters = outcome.submit_counters;
-                                apply_production_runtime_tx_telemetry(
-                                    &mut tx,
-                                    &bridge_counters,
-                                    &submit_counters,
-                                );
-                                maybe_write_running_production_health(
-                                    &config,
-                                    &**session_cell.borrow(),
-                                    init_telemetry,
-                                    &pre_loop,
-                                    &rx,
-                                    &tx,
-                                    &mut health_snapshot_cadence,
-                                );
-                                Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
-                            }
-                            Err(error) => {
-                                apply_production_runtime_tx_bind_outcome(
-                                    &mut tx,
-                                    queued.report_index,
-                                    false,
-                                    true,
-                                    true,
-                                );
-                                observe_production_runtime_tx_metadata(
-                                    &mut tx,
-                                    error.metadata.as_ref(),
-                                );
-                                bridge_counters = error.bridge_counters;
-                                submit_counters = error.submit_counters;
-                                apply_production_runtime_tx_telemetry(
-                                    &mut tx,
-                                    &bridge_counters,
-                                    &submit_counters,
-                                );
-                                maybe_write_running_production_health(
-                                    &config,
-                                    &**session_cell.borrow(),
-                                    init_telemetry,
-                                    &pre_loop,
-                                    &rx,
-                                    &tx,
-                                    &mut health_snapshot_cadence,
-                                );
-                                Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                ProductionRuntimeBridgeLoopStep::TryTx => {
+                    match tx_receiver.try_recv_prioritized() {
+                        Ok(queued) => {
+                            tx.datagrams_received = tx.datagrams_received.saturating_add(1);
+                            apply_production_runtime_tx_bind_datagram(&mut tx, queued.report_index);
+                            let tx_result = {
+                                let mut session = session_cell.borrow_mut();
+                                handle_production_bridge_tx_datagram(
+                                    &mut **session,
+                                    &queued,
+                                    ProductionRuntimeBridgeTxConfig {
+                                        channel: config.channel,
+                                        channel_bandwidth: config.bandwidth,
+                                        overrides: ProductionRuntimeBridgeTxOverrides::default(),
+                                    },
+                                    &mut bridge_counters,
+                                    &mut submit_counters,
+                                )
+                            };
+                            match tx_result {
+                                Ok(outcome) => {
+                                    apply_production_runtime_tx_bind_outcome(
+                                        &mut tx,
+                                        queued.report_index,
+                                        outcome.metadata.is_some(),
+                                        false,
+                                        outcome.metadata.is_none(),
+                                    );
+                                    observe_production_runtime_tx_metadata(
+                                        &mut tx,
+                                        outcome.metadata.as_ref(),
+                                    );
+                                    bridge_counters = outcome.bridge_counters;
+                                    submit_counters = outcome.submit_counters;
+                                    apply_production_runtime_tx_telemetry(
+                                        &mut tx,
+                                        &bridge_counters,
+                                        &submit_counters,
+                                    );
+                                    maybe_write_running_production_health(
+                                        &config,
+                                        &**session_cell.borrow(),
+                                        init_telemetry,
+                                        &pre_loop,
+                                        &rx,
+                                        &tx,
+                                        &mut health_snapshot_cadence,
+                                    );
+                                    Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                                }
+                                Err(error) => {
+                                    apply_production_runtime_tx_bind_outcome(
+                                        &mut tx,
+                                        queued.report_index,
+                                        false,
+                                        true,
+                                        true,
+                                    );
+                                    observe_production_runtime_tx_metadata(
+                                        &mut tx,
+                                        error.metadata.as_ref(),
+                                    );
+                                    bridge_counters = error.bridge_counters;
+                                    submit_counters = error.submit_counters;
+                                    apply_production_runtime_tx_telemetry(
+                                        &mut tx,
+                                        &bridge_counters,
+                                        &submit_counters,
+                                    );
+                                    maybe_write_running_production_health(
+                                        &config,
+                                        &**session_cell.borrow(),
+                                        init_telemetry,
+                                        &pre_loop,
+                                        &rx,
+                                        &tx,
+                                        &mut health_snapshot_cadence,
+                                    );
+                                    Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                                }
                             }
                         }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            Ok(ProductionRuntimeBridgeLoopStepOutcome::TxEmpty)
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            Ok(ProductionRuntimeBridgeLoopStepOutcome::TxDisconnected)
+                        }
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxEmpty)
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxDisconnected)
-                    }
-                },
+                }
                 ProductionRuntimeBridgeLoopStep::ReadRx { timeout } => {
                     let read_result = {
                         let mut session = session_cell.borrow_mut();
@@ -7536,6 +7726,8 @@ fn apply_production_runtime_tx_ingress_telemetry(
     tx.ingress_datagrams_received = ingress.datagrams_received;
     tx.ingress_bytes_received = ingress.bytes_received;
     tx.ingress_queue_send_failed = ingress.queue_send_failed;
+    tx.last_ingress_rx_unix_ms = ingress.last_datagram_rx_unix_ms;
+    tx.last_priority_ingress_rx_unix_ms = ingress.last_priority_datagram_rx_unix_ms;
     tx.ingress_pending_datagrams = ingress
         .datagrams_received
         .saturating_sub(tx.datagrams_received);
@@ -7545,11 +7737,17 @@ fn observe_production_runtime_tx_metadata(
     tx: &mut RuntimeFlowTxTelemetry,
     metadata: Option<&ProductionRuntimeBridgeTxDatagramMetadata>,
 ) {
-    let Some(observation) = metadata.and_then(|metadata| metadata.wfb_channel_observation.clone())
-    else {
+    let Some(metadata) = metadata else {
         return;
     };
-    merge_runtime_wfb_channel_observations(&mut tx.wfb_channel_observations, vec![observation]);
+    tx.last_ingress_rx_unix_ms = Some(metadata.ingress_rx_unix_ms);
+    tx.last_submit_unix_ms = Some(metadata.submit_unix_ms);
+    tx.last_ingress_to_submit_ms = Some(metadata.ingress_to_submit_ms);
+    tx.last_submit_duration_ms = Some(metadata.submit_duration_ms);
+
+    if let Some(observation) = metadata.wfb_channel_observation.clone() {
+        merge_runtime_wfb_channel_observations(&mut tx.wfb_channel_observations, vec![observation]);
+    }
 }
 
 fn production_runtime_init_telemetry(
@@ -13850,6 +14048,7 @@ mod tests {
         collections::BTreeMap,
         net::{SocketAddr, UdpSocket},
         path::PathBuf,
+        sync::{atomic::AtomicBool, mpsc, Arc},
         time::Duration,
     };
 
@@ -13865,8 +14064,9 @@ mod tests {
         bind_production_tx_ingress_sockets, create_production_rx_forward_runtimes,
         handle_production_bridge_tx_datagram, macos_usbhost_adapter_info, macos_usbhost_endpoints,
         open_android_usbhost_transport, plan_production_wfb_loop,
-        process_production_rx_packet_outcomes, run_production_bridge_loop,
-        run_production_runtime_flow, run_production_runtime_flow_with_session, runtime_unix_ms,
+        process_production_rx_packet_outcomes, production_tx_datagram_matches_priority_ports,
+        run_production_bridge_loop, run_production_runtime_flow,
+        run_production_runtime_flow_with_session, runtime_unix_ms, runtime_wfb_channel_observation,
         spawn_production_tx_ingress_receivers, write_production_runtime_ready_marker,
         write_production_runtime_service_health, AndroidUsbHostConfig, MacosUsbHostConfig,
         ProductionRuntimeAirtimeMode, ProductionRuntimeAirtimeReport,
@@ -13883,6 +14083,7 @@ mod tests {
         ProductionRuntimeRxForwardPlan, ProductionRuntimeRxForwardSnapshot,
         ProductionRuntimeServiceHealth, ProductionRuntimeServiceLifecycle,
         ProductionRuntimeServiceOperatorAction, ProductionRuntimeTddWindow,
+        ProductionRuntimeTxIngressReceiver, ProductionRuntimeTxIngressSharedCounters,
         ProductionRuntimeUsbBackend, ProductionRuntimeUsbConfig, ProductionRuntimeWfbLoopConfig,
         Rtl8812auInitOrder, Rtl8812auInitPhase, Rtl8812auTxPowerControlMode,
         RuntimeFlowRxTelemetry, RuntimeFlowTxTelemetry, RuntimeRadioCounters, RuntimeRadioError,
@@ -13894,7 +14095,8 @@ mod tests {
     };
 
     use wfb_bridge::{
-        build_wfb_data_header, RxCounters, RxForwardConfig, TxCounters, WfbChannelId,
+        build_wfb_data_header, parse_tx_datagram, RxCounters, RxForwardConfig, TxCounters,
+        WfbChannelId,
     };
 
     #[derive(Debug, Default)]
@@ -15353,6 +15555,8 @@ mod tests {
             ingress_bytes_received: 4096,
             ingress_queue_send_failed: 0,
             ingress_pending_datagrams: 0,
+            last_ingress_rx_unix_ms: Some(4567),
+            last_priority_ingress_rx_unix_ms: Some(4567),
             datagrams_received: 5,
             submitted_frames: 5,
             failed_submissions: 0,
@@ -15361,6 +15565,8 @@ mod tests {
             wfb_channel_observations: Vec::new(),
             tx_binds: Vec::new(),
             last_submit_unix_ms: Some(5678),
+            last_ingress_to_submit_ms: Some(12),
+            last_submit_duration_ms: Some(1),
         };
 
         assert_eq!(rx.forwarded_payloads, 3);
@@ -15807,6 +16013,8 @@ mod tests {
                     ingress_bytes_received: 64,
                     ingress_queue_send_failed: 0,
                     ingress_pending_datagrams: 0,
+                    last_ingress_rx_unix_ms: None,
+                    last_priority_ingress_rx_unix_ms: None,
                     datagrams_received: 1,
                     submitted_frames: 1,
                     failed_submissions: 0,
@@ -15815,6 +16023,8 @@ mod tests {
                     wfb_channel_observations: Vec::new(),
                     tx_binds: Vec::new(),
                     last_submit_unix_ms: None,
+                    last_ingress_to_submit_ms: None,
+                    last_submit_duration_ms: None,
                 },
                 counters: RuntimeRadioCounters::default(),
                 result: ProductionRuntimeFlowResult::Pass,
@@ -15882,6 +16092,8 @@ mod tests {
                     ingress_bytes_received: 64,
                     ingress_queue_send_failed: 0,
                     ingress_pending_datagrams: 0,
+                    last_ingress_rx_unix_ms: None,
+                    last_priority_ingress_rx_unix_ms: None,
                     datagrams_received: 1,
                     submitted_frames: 1,
                     failed_submissions: 0,
@@ -15890,6 +16102,8 @@ mod tests {
                     wfb_channel_observations: Vec::new(),
                     tx_binds: Vec::new(),
                     last_submit_unix_ms: None,
+                    last_ingress_to_submit_ms: None,
+                    last_submit_duration_ms: None,
                 },
                 counters: RuntimeRadioCounters::default(),
                 result: ProductionRuntimeFlowResult::Pass,
@@ -16380,6 +16594,54 @@ mod tests {
         assert_eq!(telemetry.queue_send_failed, 0);
     }
 
+    #[test]
+    fn production_tx_ingress_priority_match_uses_destination_radio_port() {
+        let normal = valid_wfb_tx_datagram_for_radio_port(0);
+        let control = valid_wfb_tx_datagram_for_radio_port(2);
+
+        assert!(!production_tx_datagram_matches_priority_ports(
+            &normal,
+            &[2]
+        ));
+        assert!(production_tx_datagram_matches_priority_ports(
+            &control,
+            &[2]
+        ));
+    }
+
+    #[test]
+    fn production_tx_ingress_receiver_drains_priority_before_normal() {
+        let normal = queued_tx_datagram(valid_wfb_tx_datagram_for_radio_port(0));
+        let control = queued_tx_datagram(valid_wfb_tx_datagram_for_radio_port(2));
+        let (priority_sender, priority_receiver) = mpsc::sync_channel(4);
+        let (sender, receiver) = mpsc::sync_channel(4);
+        sender.try_send(normal).expect("normal queued");
+        priority_sender.try_send(control).expect("priority queued");
+        drop(priority_sender);
+        drop(sender);
+        let ingress = ProductionRuntimeTxIngressReceiver {
+            priority_receiver,
+            receiver,
+            stop: Arc::new(AtomicBool::new(false)),
+            counters: Arc::new(ProductionRuntimeTxIngressSharedCounters::default()),
+            handles: Vec::new(),
+        };
+
+        let first = ingress.try_recv_prioritized().expect("first datagram");
+        let second = ingress.try_recv_prioritized().expect("second datagram");
+
+        let first_observation = parse_tx_datagram(&first.data)
+            .ok()
+            .and_then(|parsed| runtime_wfb_channel_observation(parsed.ieee80211_frame))
+            .expect("first WFB observation");
+        let second_observation = parse_tx_datagram(&second.data)
+            .ok()
+            .and_then(|parsed| runtime_wfb_channel_observation(parsed.ieee80211_frame))
+            .expect("second WFB observation");
+        assert_eq!(first_observation.destination_radio_port, 2);
+        assert_eq!(second_observation.destination_radio_port, 0);
+    }
+
     fn runtime_tx_session(transport: MockTransport) -> RuntimeRadioSession<MockTransport> {
         let endpoints = UsbEndpoints {
             interface_number: 0,
@@ -16398,13 +16660,17 @@ mod tests {
     }
 
     fn valid_wfb_tx_datagram() -> Vec<u8> {
+        valid_wfb_tx_datagram_for_radio_port(0x03)
+    }
+
+    fn valid_wfb_tx_datagram_for_radio_port(radio_port: u8) -> Vec<u8> {
         let mut packet = Vec::new();
         packet.extend_from_slice(&0x0102_0304u32.to_be_bytes());
         packet.extend_from_slice(&[
             0x00, 0x00, 0x0d, 0x00, 0x00, 0x80, 0x08, 0x00, 0x08, 0x00, 0x37, 0x01, 0x03,
         ]);
         packet.extend_from_slice(&build_wfb_data_header(
-            WfbChannelId::new(0x000102, 0x03).expect("channel ID"),
+            WfbChannelId::new(0x000102, radio_port).expect("channel ID"),
             0,
         ));
         packet
@@ -16415,6 +16681,7 @@ mod tests {
             report_index: 0,
             peer: "127.0.0.1:5600".parse().expect("peer"),
             data,
+            received_unix_ms: runtime_unix_ms(),
         }
     }
 
@@ -16946,6 +17213,50 @@ mod tests {
         assert_eq!(max_burst_seen, 2);
         assert!(rx_polls >= 1);
         assert!(outcome.rx_polls >= 1);
+    }
+
+    #[test]
+    fn production_bridge_loop_executor_drains_paced_tx_bursts_before_rx() {
+        let config = ProductionRuntimeBridgeLoopRunConfig::from_bounds(0, 1, 4, 3)
+            .with_tx_min_interval(1_000);
+        let mut tx_remaining = 3u64;
+        let mut tx_in_burst = 0u32;
+        let mut max_burst_seen = 0u32;
+        let mut rx_polls = 0u32;
+
+        let outcome = run_production_bridge_loop(
+            config,
+            |_| {},
+            || false,
+            |step| -> Result<ProductionRuntimeBridgeLoopStepOutcome, std::convert::Infallible> {
+                match step {
+                    ProductionRuntimeBridgeLoopStep::TryTx if tx_remaining > 0 => {
+                        tx_remaining -= 1;
+                        tx_in_burst += 1;
+                        max_burst_seen = max_burst_seen.max(tx_in_burst);
+                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                    }
+                    ProductionRuntimeBridgeLoopStep::TryTx => {
+                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxEmpty)
+                    }
+                    ProductionRuntimeBridgeLoopStep::ReadRx { .. } => {
+                        rx_polls += 1;
+                        tx_in_burst = 0;
+                        Ok(ProductionRuntimeBridgeLoopStepOutcome::RxTimeout)
+                    }
+                }
+            },
+        )
+        .expect("loop outcome");
+
+        assert_eq!(
+            outcome.stop_reason,
+            ProductionRuntimeBridgeLoopStopReason::TxDatagramLimit
+        );
+        assert_eq!(outcome.tx_datagrams_processed, 3);
+        assert_eq!(max_burst_seen, 3);
+        assert_eq!(outcome.tx_polls, 3);
+        assert!(rx_polls >= 1);
     }
 
     #[test]
