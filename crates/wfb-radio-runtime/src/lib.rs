@@ -1127,6 +1127,8 @@ pub struct RuntimeFlowTxTelemetry {
     pub ingress_bytes_received: u64,
     pub ingress_queue_send_failed: u64,
     pub ingress_pending_datagrams: u64,
+    pub last_ingress_rx_unix_ms: Option<u64>,
+    pub last_priority_ingress_rx_unix_ms: Option<u64>,
     pub datagrams_received: u64,
     pub submitted_frames: u64,
     pub failed_submissions: u64,
@@ -1135,6 +1137,8 @@ pub struct RuntimeFlowTxTelemetry {
     pub wfb_channel_observations: Vec<RuntimeWfbChannelObservation>,
     pub tx_binds: Vec<RuntimeTxBindTelemetry>,
     pub last_submit_unix_ms: Option<u64>,
+    pub last_ingress_to_submit_ms: Option<u64>,
+    pub last_submit_duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1650,6 +1654,8 @@ pub struct ProductionRuntimeTxIngressTelemetry {
     pub datagrams_received: u64,
     pub bytes_received: u64,
     pub queue_send_failed: u64,
+    pub last_datagram_rx_unix_ms: Option<u64>,
+    pub last_priority_datagram_rx_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -1657,6 +1663,8 @@ struct ProductionRuntimeTxIngressSharedCounters {
     datagrams_received: AtomicU64,
     bytes_received: AtomicU64,
     queue_send_failed: AtomicU64,
+    last_datagram_rx_ms: AtomicU64,
+    last_priority_datagram_rx_ms: AtomicU64,
 }
 
 impl ProductionRuntimeTxIngressSharedCounters {
@@ -1665,6 +1673,12 @@ impl ProductionRuntimeTxIngressSharedCounters {
             datagrams_received: self.datagrams_received.load(Ordering::Relaxed),
             bytes_received: self.bytes_received.load(Ordering::Relaxed),
             queue_send_failed: self.queue_send_failed.load(Ordering::Relaxed),
+            last_datagram_rx_unix_ms: nonzero_unix_ms(
+                self.last_datagram_rx_ms.load(Ordering::Relaxed),
+            ),
+            last_priority_datagram_rx_unix_ms: nonzero_unix_ms(
+                self.last_priority_datagram_rx_ms.load(Ordering::Relaxed),
+            ),
         }
     }
 }
@@ -1674,6 +1688,7 @@ pub struct ProductionRuntimeQueuedDatagram {
     pub report_index: usize,
     pub peer: SocketAddr,
     pub data: Vec<u8>,
+    pub received_unix_ms: u64,
 }
 
 #[derive(Debug)]
@@ -1785,19 +1800,29 @@ pub fn spawn_production_tx_ingress_receivers(
             while !stop.load(Ordering::Relaxed) {
                 match tx_socket.socket.recv_from(&mut buf) {
                     Ok((len, peer)) => {
+                        let received_unix_ms = runtime_unix_ms();
                         counters.datagrams_received.fetch_add(1, Ordering::Relaxed);
                         counters
                             .bytes_received
                             .fetch_add(len as u64, Ordering::Relaxed);
+                        counters
+                            .last_datagram_rx_ms
+                            .store(received_unix_ms, Ordering::Relaxed);
                         let queued = ProductionRuntimeQueuedDatagram {
                             report_index: tx_socket.report_index,
                             peer,
                             data: buf[..len].to_vec(),
+                            received_unix_ms,
                         };
                         let is_priority = production_tx_datagram_matches_priority_ports(
                             &queued.data,
                             priority_radio_ports.as_slice(),
                         );
+                        if is_priority {
+                            counters
+                                .last_priority_datagram_rx_ms
+                                .store(received_unix_ms, Ordering::Relaxed);
+                        }
                         let send_result = if is_priority {
                             priority_sender.try_send(queued)
                         } else {
@@ -1870,6 +1895,10 @@ fn production_tx_datagram_matches_priority_ports(datagram: &[u8], priority_ports
     };
     runtime_wfb_channel_observation(parsed.ieee80211_frame)
         .is_some_and(|observation| priority_ports.contains(&observation.destination_radio_port))
+}
+
+fn nonzero_unix_ms(value: u64) -> Option<u64> {
+    (value != 0).then_some(value)
 }
 
 #[cfg(unix)]
@@ -2243,6 +2272,10 @@ pub struct ProductionRuntimeBridgeTxConfig {
 pub struct ProductionRuntimeBridgeTxDatagramMetadata {
     pub peer: SocketAddr,
     pub datagram_len: usize,
+    pub ingress_rx_unix_ms: u64,
+    pub submit_unix_ms: u64,
+    pub ingress_to_submit_ms: u64,
+    pub submit_duration_ms: u64,
     pub fwmark: u32,
     pub radiotap_len: usize,
     pub frame_len: usize,
@@ -2418,9 +2451,17 @@ where
             });
         }
     };
+    let submit_started_unix_ms = runtime_unix_ms();
+    let submit_result =
+        session.submit_80211_frame(tx_frame, config.channel, tx_options, submit_counters);
+    let submit_finished_unix_ms = runtime_unix_ms();
     let metadata = ProductionRuntimeBridgeTxDatagramMetadata {
         peer: queued.peer,
         datagram_len: datagram.len(),
+        ingress_rx_unix_ms: queued.received_unix_ms,
+        submit_unix_ms: submit_finished_unix_ms,
+        ingress_to_submit_ms: submit_started_unix_ms.saturating_sub(queued.received_unix_ms),
+        submit_duration_ms: submit_finished_unix_ms.saturating_sub(submit_started_unix_ms),
         fwmark: parsed.fwmark,
         radiotap_len: parsed.radiotap_len,
         frame_len: tx_frame.len(),
@@ -2432,7 +2473,7 @@ where
     };
 
     bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
-    match session.submit_80211_frame(tx_frame, config.channel, tx_options, submit_counters) {
+    match submit_result {
         Ok(_) => {
             bridge_counters.injected = bridge_counters.injected.saturating_add(1);
             Ok(ProductionRuntimeBridgeTxOutcome {
@@ -7685,6 +7726,8 @@ fn apply_production_runtime_tx_ingress_telemetry(
     tx.ingress_datagrams_received = ingress.datagrams_received;
     tx.ingress_bytes_received = ingress.bytes_received;
     tx.ingress_queue_send_failed = ingress.queue_send_failed;
+    tx.last_ingress_rx_unix_ms = ingress.last_datagram_rx_unix_ms;
+    tx.last_priority_ingress_rx_unix_ms = ingress.last_priority_datagram_rx_unix_ms;
     tx.ingress_pending_datagrams = ingress
         .datagrams_received
         .saturating_sub(tx.datagrams_received);
@@ -7694,11 +7737,17 @@ fn observe_production_runtime_tx_metadata(
     tx: &mut RuntimeFlowTxTelemetry,
     metadata: Option<&ProductionRuntimeBridgeTxDatagramMetadata>,
 ) {
-    let Some(observation) = metadata.and_then(|metadata| metadata.wfb_channel_observation.clone())
-    else {
+    let Some(metadata) = metadata else {
         return;
     };
-    merge_runtime_wfb_channel_observations(&mut tx.wfb_channel_observations, vec![observation]);
+    tx.last_ingress_rx_unix_ms = Some(metadata.ingress_rx_unix_ms);
+    tx.last_submit_unix_ms = Some(metadata.submit_unix_ms);
+    tx.last_ingress_to_submit_ms = Some(metadata.ingress_to_submit_ms);
+    tx.last_submit_duration_ms = Some(metadata.submit_duration_ms);
+
+    if let Some(observation) = metadata.wfb_channel_observation.clone() {
+        merge_runtime_wfb_channel_observations(&mut tx.wfb_channel_observations, vec![observation]);
+    }
 }
 
 fn production_runtime_init_telemetry(
@@ -15506,6 +15555,8 @@ mod tests {
             ingress_bytes_received: 4096,
             ingress_queue_send_failed: 0,
             ingress_pending_datagrams: 0,
+            last_ingress_rx_unix_ms: Some(4567),
+            last_priority_ingress_rx_unix_ms: Some(4567),
             datagrams_received: 5,
             submitted_frames: 5,
             failed_submissions: 0,
@@ -15514,6 +15565,8 @@ mod tests {
             wfb_channel_observations: Vec::new(),
             tx_binds: Vec::new(),
             last_submit_unix_ms: Some(5678),
+            last_ingress_to_submit_ms: Some(12),
+            last_submit_duration_ms: Some(1),
         };
 
         assert_eq!(rx.forwarded_payloads, 3);
@@ -15960,6 +16013,8 @@ mod tests {
                     ingress_bytes_received: 64,
                     ingress_queue_send_failed: 0,
                     ingress_pending_datagrams: 0,
+                    last_ingress_rx_unix_ms: None,
+                    last_priority_ingress_rx_unix_ms: None,
                     datagrams_received: 1,
                     submitted_frames: 1,
                     failed_submissions: 0,
@@ -15968,6 +16023,8 @@ mod tests {
                     wfb_channel_observations: Vec::new(),
                     tx_binds: Vec::new(),
                     last_submit_unix_ms: None,
+                    last_ingress_to_submit_ms: None,
+                    last_submit_duration_ms: None,
                 },
                 counters: RuntimeRadioCounters::default(),
                 result: ProductionRuntimeFlowResult::Pass,
@@ -16035,6 +16092,8 @@ mod tests {
                     ingress_bytes_received: 64,
                     ingress_queue_send_failed: 0,
                     ingress_pending_datagrams: 0,
+                    last_ingress_rx_unix_ms: None,
+                    last_priority_ingress_rx_unix_ms: None,
                     datagrams_received: 1,
                     submitted_frames: 1,
                     failed_submissions: 0,
@@ -16043,6 +16102,8 @@ mod tests {
                     wfb_channel_observations: Vec::new(),
                     tx_binds: Vec::new(),
                     last_submit_unix_ms: None,
+                    last_ingress_to_submit_ms: None,
+                    last_submit_duration_ms: None,
                 },
                 counters: RuntimeRadioCounters::default(),
                 result: ProductionRuntimeFlowResult::Pass,
@@ -16620,6 +16681,7 @@ mod tests {
             report_index: 0,
             peer: "127.0.0.1:5600".parse().expect("peer"),
             data,
+            received_unix_ms: runtime_unix_ms(),
         }
     }
 
