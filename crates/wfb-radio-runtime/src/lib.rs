@@ -31,8 +31,8 @@ use radio_core::{
 };
 use serde::{Deserialize, Serialize};
 use wfb_bridge::{
-    build_rx_forward_datagram, parse_tx_datagram, RadiotapError, RxCounters, RxForwardConfig,
-    TxCounters, TxDatagramError, WfbChannelId,
+    build_rx_forward_datagram, build_wfb_action_frame, parse_tx_datagram, RadiotapError,
+    RxCounters, RxForwardConfig, TxCounters, TxDatagramError, WfbChannelId,
 };
 
 #[cfg(target_os = "macos")]
@@ -1991,10 +1991,57 @@ where
             while (unlimited_datagrams || tx_datagrams_processed < config.max_datagrams)
                 && tx_burst_count < config.tx_burst_limit
             {
+                let mut tx_now = std::time::Instant::now();
+                if let Some(deadline) = deadline {
+                    if tx_now >= deadline {
+                        return Ok(ProductionRuntimeBridgeLoopOutcome {
+                            stop_reason: ProductionRuntimeBridgeLoopStopReason::DurationElapsed,
+                            tx_datagrams_processed,
+                            iterations,
+                            tx_polls,
+                            rx_polls,
+                            airtime_tx_allowed_iterations,
+                            airtime_tx_gated_iterations,
+                        });
+                    }
+                }
+                if !config
+                    .airtime_schedule
+                    .tx_allowed_at_elapsed(tx_now.saturating_duration_since(started))
+                {
+                    break;
+                }
                 if let Some(last_tx_processed_at) = last_tx_processed_at {
-                    let elapsed_since_tx = now.saturating_duration_since(last_tx_processed_at);
+                    let elapsed_since_tx = tx_now.saturating_duration_since(last_tx_processed_at);
                     if elapsed_since_tx < config.tx_min_interval {
-                        break;
+                        let wait = config.tx_min_interval - elapsed_since_tx;
+                        if let Some(deadline) = deadline {
+                            if deadline.saturating_duration_since(tx_now) <= wait {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(wait);
+                        tx_now = std::time::Instant::now();
+                        if let Some(deadline) = deadline {
+                            if tx_now >= deadline {
+                                return Ok(ProductionRuntimeBridgeLoopOutcome {
+                                    stop_reason:
+                                        ProductionRuntimeBridgeLoopStopReason::DurationElapsed,
+                                    tx_datagrams_processed,
+                                    iterations,
+                                    tx_polls,
+                                    rx_polls,
+                                    airtime_tx_allowed_iterations,
+                                    airtime_tx_gated_iterations,
+                                });
+                            }
+                        }
+                        if !config
+                            .airtime_schedule
+                            .tx_allowed_at_elapsed(tx_now.saturating_duration_since(started))
+                        {
+                            break;
+                        }
                     }
                 }
                 tx_polls = tx_polls.saturating_add(1);
@@ -2260,8 +2307,29 @@ where
         config.channel_bandwidth,
         parsed.tx_options,
     );
-    let frame_bytes = parsed.ieee80211_frame.len() as u64;
-    let packet = match build_tx_packet(parsed.ieee80211_frame, config.channel, tx_options) {
+    let action_frame: Vec<u8>;
+    let tx_frame = if production_action_carrier_enabled() {
+        action_frame = match build_wfb_action_frame(parsed.ieee80211_frame) {
+            Ok(frame) => frame,
+            Err(_) => {
+                bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
+                bridge_counters.dropped = bridge_counters.dropped.saturating_add(1);
+                bridge_counters.malformed = bridge_counters.malformed.saturating_add(1);
+                return Ok(ProductionRuntimeBridgeTxOutcome {
+                    metadata: None,
+                    datagram_bytes,
+                    frame_bytes: parsed.ieee80211_frame.len() as u64,
+                    bridge_counters: bridge_counters.clone(),
+                    submit_counters: submit_counters.clone(),
+                });
+            }
+        };
+        action_frame.as_slice()
+    } else {
+        parsed.ieee80211_frame
+    };
+    let frame_bytes = tx_frame.len() as u64;
+    let packet = match build_tx_packet(tx_frame, config.channel, tx_options) {
         Ok(packet) => packet,
         Err(_) => {
             bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
@@ -2281,21 +2349,16 @@ where
         datagram_len: datagram.len(),
         fwmark: parsed.fwmark,
         radiotap_len: parsed.radiotap_len,
-        frame_len: parsed.ieee80211_frame.len(),
+        frame_len: tx_frame.len(),
         packet_len: packet.len(),
         tx_descriptor_preview_hex: encode_runtime_hex(&packet[..TX_DESC_SIZE.min(packet.len())]),
-        wfb_channel_observation: runtime_wfb_channel_observation(parsed.ieee80211_frame),
+        wfb_channel_observation: runtime_wfb_channel_observation(tx_frame),
         tx_profile: config.overrides.tx_profile,
         tx_options,
     };
 
     bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
-    match session.submit_80211_frame(
-        parsed.ieee80211_frame,
-        config.channel,
-        tx_options,
-        submit_counters,
-    ) {
+    match session.submit_80211_frame(tx_frame, config.channel, tx_options, submit_counters) {
         Ok(_) => {
             bridge_counters.injected = bridge_counters.injected.saturating_add(1);
             Ok(ProductionRuntimeBridgeTxOutcome {
@@ -2319,6 +2382,16 @@ where
             })
         }
     }
+}
+
+fn production_action_carrier_enabled() -> bool {
+    matches!(
+        std::env::var("ARC_WFB_TX_CARRIER")
+            .ok()
+            .as_deref()
+            .map(|value| value.trim()),
+        Some("action" | "vendor-action" | "vendor_action")
+    )
 }
 
 fn is_unsupported_runtime_radiotap(error: &TxDatagramError) -> bool {
@@ -16946,6 +17019,50 @@ mod tests {
         assert_eq!(max_burst_seen, 2);
         assert!(rx_polls >= 1);
         assert!(outcome.rx_polls >= 1);
+    }
+
+    #[test]
+    fn production_bridge_loop_executor_drains_paced_tx_bursts_before_rx() {
+        let config = ProductionRuntimeBridgeLoopRunConfig::from_bounds(0, 1, 4, 3)
+            .with_tx_min_interval(1_000);
+        let mut tx_remaining = 3u64;
+        let mut tx_in_burst = 0u32;
+        let mut max_burst_seen = 0u32;
+        let mut rx_polls = 0u32;
+
+        let outcome = run_production_bridge_loop(
+            config,
+            |_| {},
+            || false,
+            |step| -> Result<ProductionRuntimeBridgeLoopStepOutcome, std::convert::Infallible> {
+                match step {
+                    ProductionRuntimeBridgeLoopStep::TryTx if tx_remaining > 0 => {
+                        tx_remaining -= 1;
+                        tx_in_burst += 1;
+                        max_burst_seen = max_burst_seen.max(tx_in_burst);
+                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                    }
+                    ProductionRuntimeBridgeLoopStep::TryTx => {
+                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxEmpty)
+                    }
+                    ProductionRuntimeBridgeLoopStep::ReadRx { .. } => {
+                        rx_polls += 1;
+                        tx_in_burst = 0;
+                        Ok(ProductionRuntimeBridgeLoopStepOutcome::RxTimeout)
+                    }
+                }
+            },
+        )
+        .expect("loop outcome");
+
+        assert_eq!(
+            outcome.stop_reason,
+            ProductionRuntimeBridgeLoopStopReason::TxDatagramLimit
+        );
+        assert_eq!(outcome.tx_datagrams_processed, 3);
+        assert_eq!(max_burst_seen, 3);
+        assert_eq!(outcome.tx_polls, 3);
+        assert!(rx_polls >= 1);
     }
 
     #[test]

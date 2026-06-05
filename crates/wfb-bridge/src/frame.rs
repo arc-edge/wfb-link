@@ -2,12 +2,14 @@ use serde::Serialize;
 use thiserror::Error;
 
 pub const WFB_IEEE80211_HEADER_LEN: usize = 24;
+pub const WFB_ACTION_PREFIX: [u8; 5] = [0x7f, 0x00, 0x11, 0x22, 0x01];
 const WFB_MAC_PREFIX: [u8; 2] = [0x57, 0x42];
 const SRC_MAC_PREFIX_OFFSET: usize = 10;
 const SRC_CHANNEL_ID_OFFSET: usize = 12;
 const DST_MAC_PREFIX_OFFSET: usize = 16;
 const DST_CHANNEL_ID_OFFSET: usize = 18;
 const FRAME_SEQ_OFFSET: usize = 22;
+const FRAME_TYPE_ACTION: u8 = 0xd0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct WfbChannelId {
@@ -50,6 +52,15 @@ pub enum WfbFrameError {
 }
 
 pub fn extract_wfb_payload(frame: &[u8], expected: WfbChannelId) -> Result<&[u8], WfbFrameError> {
+    if frame.len() >= WFB_IEEE80211_HEADER_LEN + WFB_ACTION_PREFIX.len()
+        && frame[0] == FRAME_TYPE_ACTION
+        && frame[WFB_IEEE80211_HEADER_LEN..].starts_with(&WFB_ACTION_PREFIX)
+    {
+        validate_wfb_action_header(frame, expected)?;
+        let payload = &frame[WFB_IEEE80211_HEADER_LEN + WFB_ACTION_PREFIX.len()..];
+        return Ok(payload);
+    }
+
     validate_wfb_header(frame, expected)?;
     Ok(&frame[WFB_IEEE80211_HEADER_LEN..])
 }
@@ -69,7 +80,48 @@ pub fn build_wfb_data_header(
     header
 }
 
+pub fn build_wfb_action_frame(frame: &[u8]) -> Result<Vec<u8>, WfbFrameError> {
+    validate_wfb_prefix(frame)?;
+
+    let mut out = Vec::with_capacity(frame.len() + WFB_ACTION_PREFIX.len());
+    out.extend_from_slice(&frame[..WFB_IEEE80211_HEADER_LEN]);
+    out[0] = FRAME_TYPE_ACTION;
+    out[1] = 0x00;
+    out.extend_from_slice(&WFB_ACTION_PREFIX);
+    out.extend_from_slice(&frame[WFB_IEEE80211_HEADER_LEN..]);
+    Ok(out)
+}
+
 fn validate_wfb_header(frame: &[u8], expected: WfbChannelId) -> Result<(), WfbFrameError> {
+    validate_wfb_prefix(frame)?;
+
+    let expected_bytes = expected.raw_be_bytes();
+    if frame[SRC_CHANNEL_ID_OFFSET..SRC_CHANNEL_ID_OFFSET + 4] != expected_bytes
+        || frame[DST_CHANNEL_ID_OFFSET..DST_CHANNEL_ID_OFFSET + 4] != expected_bytes
+    {
+        return Err(WfbFrameError::ChannelIdMismatch);
+    }
+    Ok(())
+}
+
+fn validate_wfb_action_header(frame: &[u8], expected: WfbChannelId) -> Result<(), WfbFrameError> {
+    if frame.len() < WFB_IEEE80211_HEADER_LEN {
+        return Err(WfbFrameError::TooShort {
+            actual_len: frame.len(),
+        });
+    }
+    if frame[DST_MAC_PREFIX_OFFSET..DST_MAC_PREFIX_OFFSET + 2] != WFB_MAC_PREFIX {
+        return Err(WfbFrameError::PrefixMismatch);
+    }
+
+    let expected_bytes = expected.raw_be_bytes();
+    if frame[DST_CHANNEL_ID_OFFSET..DST_CHANNEL_ID_OFFSET + 4] != expected_bytes {
+        return Err(WfbFrameError::ChannelIdMismatch);
+    }
+    Ok(())
+}
+
+fn validate_wfb_prefix(frame: &[u8]) -> Result<(), WfbFrameError> {
     if frame.len() < WFB_IEEE80211_HEADER_LEN {
         return Err(WfbFrameError::TooShort {
             actual_len: frame.len(),
@@ -79,13 +131,6 @@ fn validate_wfb_header(frame: &[u8], expected: WfbChannelId) -> Result<(), WfbFr
         || frame[DST_MAC_PREFIX_OFFSET..DST_MAC_PREFIX_OFFSET + 2] != WFB_MAC_PREFIX
     {
         return Err(WfbFrameError::PrefixMismatch);
-    }
-
-    let expected_bytes = expected.raw_be_bytes();
-    if frame[SRC_CHANNEL_ID_OFFSET..SRC_CHANNEL_ID_OFFSET + 4] != expected_bytes
-        || frame[DST_CHANNEL_ID_OFFSET..DST_CHANNEL_ID_OFFSET + 4] != expected_bytes
-    {
-        return Err(WfbFrameError::ChannelIdMismatch);
     }
     Ok(())
 }
@@ -114,6 +159,43 @@ mod tests {
         let channel = WfbChannelId::new(0x000102, 0x03).expect("channel");
         let mut frame = build_wfb_data_header(channel, 0x10).to_vec();
         frame.extend_from_slice(b"payload");
+
+        assert_eq!(
+            extract_wfb_payload(&frame, channel).expect("payload"),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn extracts_payload_from_action_carrier_frame() {
+        let channel = WfbChannelId::new(0x000102, 0x03).expect("channel");
+        let mut frame = build_wfb_data_header(channel, 0x10).to_vec();
+        frame.extend_from_slice(b"payload");
+
+        let action = build_wfb_action_frame(&frame).expect("action frame");
+
+        assert_eq!(action[0], FRAME_TYPE_ACTION);
+        assert_eq!(action[1], 0x00);
+        assert_eq!(&action[10..22], &frame[10..22]);
+        assert_eq!(
+            &action[WFB_IEEE80211_HEADER_LEN..WFB_IEEE80211_HEADER_LEN + WFB_ACTION_PREFIX.len()],
+            WFB_ACTION_PREFIX
+        );
+        assert_eq!(
+            extract_wfb_payload(&action, channel).expect("payload"),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn extracts_payload_from_action_carrier_with_physical_source_addr() {
+        let channel = WfbChannelId::new(0x000102, 0x03).expect("channel");
+        let mut frame = build_wfb_data_header(channel, 0x10).to_vec();
+        frame[10..16].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        frame.extend_from_slice(&WFB_ACTION_PREFIX);
+        frame.extend_from_slice(b"payload");
+        frame[0] = FRAME_TYPE_ACTION;
+        frame[1] = 0x00;
 
         assert_eq!(
             extract_wfb_payload(&frame, channel).expect("payload"),
