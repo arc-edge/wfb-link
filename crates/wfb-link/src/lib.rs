@@ -102,6 +102,30 @@ pub trait LinkHandle: Send {
     fn health(&self) -> Result<LinkHealth>;
     fn request_stop(&self) -> Result<()>;
     fn join(self: Box<Self>) -> Result<LinkReport>;
+
+    /// Recovery ladder rung 1: enqueue an RX kick transmission.
+    ///
+    /// Cheap and safe to call in any lifecycle state; the runtime loop picks
+    /// the request up and re-sends the RX startup kick frame (same path as the
+    /// RX liveness watchdog, subject to the same minimum interval between
+    /// kicks) without disturbing helpers or lifecycle.
+    fn kick_rx(&self) -> Result<()> {
+        Err(LinkError::UnsupportedBackend(
+            "kick_rx is not supported by this link backend",
+        ))
+    }
+
+    /// Recovery ladder rung 3: stop and restart the radio runtime and
+    /// supervised helpers within the same process.
+    ///
+    /// Reuses the existing teardown path, restarts from the original start
+    /// configuration, and returns Ready on success. Not thread-safe with
+    /// concurrent handle use; the consumer serializes recovery actions.
+    fn restart(&mut self, _ready_timeout: Duration) -> Result<LinkReady> {
+        Err(LinkError::UnsupportedBackend(
+            "restart is not supported by this link backend",
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1301,6 +1325,7 @@ impl LinkBackend for ManagedWfbStreamsBackend {
 
 impl UserspaceRadioHandle {
     fn start(config: UserspaceRadioConfig) -> Result<Self> {
+        let restart_config = config.clone();
         let UserspaceRadioConfig {
             mut runtime_config,
             mut execution_inputs,
@@ -1323,8 +1348,10 @@ impl UserspaceRadioHandle {
         remove_file_if_exists(&health_file)?;
 
         let stop_requested = Arc::new(AtomicBool::new(false));
+        let rx_kick_requested = Arc::new(AtomicBool::new(false));
         execution_inputs.process_signal_stop = false;
         execution_inputs.external_stop_requested = Some(Arc::clone(&stop_requested));
+        execution_inputs.external_rx_kick_requested = Some(Arc::clone(&rx_kick_requested));
 
         let join_handle =
             thread::spawn(move || run_production_runtime_flow(runtime_config, execution_inputs));
@@ -1333,10 +1360,12 @@ impl UserspaceRadioHandle {
             endpoints,
             startup_degraded_streams,
             stop_requested,
-            join_handle,
+            rx_kick_requested,
+            join_handle: Some(join_handle),
             ready_file,
             health_file,
             ready_poll_interval,
+            restart_config,
         })
     }
 }
@@ -1654,10 +1683,24 @@ pub struct UserspaceRadioHandle {
     endpoints: LinkEndpoints,
     startup_degraded_streams: Vec<LinkStreamDegradation>,
     stop_requested: Arc<AtomicBool>,
-    join_handle: JoinHandle<ProductionRuntimeFlowReport>,
+    rx_kick_requested: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<ProductionRuntimeFlowReport>>,
     ready_file: PathBuf,
     health_file: PathBuf,
     ready_poll_interval: Duration,
+    restart_config: UserspaceRadioConfig,
+}
+
+impl UserspaceRadioHandle {
+    /// Signal the runtime to stop and join its thread, returning the final
+    /// runtime report (or `None` when the runtime was already joined).
+    fn stop_and_join_runtime(&mut self) -> Result<Option<ProductionRuntimeFlowReport>> {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        match self.join_handle.take() {
+            Some(handle) => handle.join().map(Some).map_err(|_| LinkError::JoinFailed),
+            None => Ok(None),
+        }
+    }
 }
 
 impl LinkHandle for UserspaceRadioHandle {
@@ -1689,7 +1732,11 @@ impl LinkHandle for UserspaceRadioHandle {
                     Err(error) => return Err(error),
                 }
             }
-            if self.join_handle.is_finished() {
+            if self
+                .join_handle
+                .as_ref()
+                .map_or(true, JoinHandle::is_finished)
+            {
                 return Err(LinkError::BackendExitedBeforeReady);
             }
             if started.elapsed() >= timeout {
@@ -1755,7 +1802,11 @@ impl LinkHandle for UserspaceRadioHandle {
         );
         let degraded_streams = degraded_stream_names(&streams);
         Ok(LinkHealth {
-            lifecycle: if self.join_handle.is_finished() {
+            lifecycle: if self
+                .join_handle
+                .as_ref()
+                .map_or(true, JoinHandle::is_finished)
+            {
                 LinkLifecycle::Failed
             } else {
                 LinkLifecycle::Starting
@@ -1775,6 +1826,18 @@ impl LinkHandle for UserspaceRadioHandle {
         Ok(())
     }
 
+    fn kick_rx(&self) -> Result<()> {
+        self.rx_kick_requested.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn restart(&mut self, ready_timeout: Duration) -> Result<LinkReady> {
+        let config = self.restart_config.clone();
+        let _ = self.stop_and_join_runtime()?;
+        *self = Self::start(config)?;
+        self.wait_ready(ready_timeout)
+    }
+
     fn join(self: Box<Self>) -> Result<LinkReport> {
         let UserspaceRadioHandle {
             endpoints,
@@ -1782,7 +1845,10 @@ impl LinkHandle for UserspaceRadioHandle {
             join_handle,
             ..
         } = *self;
-        let report = join_handle.join().map_err(|_| LinkError::JoinFailed)?;
+        let report = join_handle
+            .ok_or(LinkError::JoinFailed)?
+            .join()
+            .map_err(|_| LinkError::JoinFailed)?;
         let lifecycle = match report.result {
             ProductionRuntimeFlowResult::Pass => LinkLifecycle::Stopped,
             ProductionRuntimeFlowResult::Fail => LinkLifecycle::Failed,
@@ -2060,10 +2126,12 @@ pub struct ManagedWfbStreamsHandle {
     tunnel_report: Option<ManagedWfbTunnelRuntimeReport>,
     startup_degradations: Vec<LinkStreamDegradation>,
     startup_settle: Duration,
+    restart_config: ManagedWfbStreamsConfig,
 }
 
 impl ManagedWfbStreamsHandle {
     fn start(mut config: ManagedWfbStreamsConfig) -> Result<Self> {
+        let restart_config = config.clone();
         config.refresh_endpoints();
         require_existing_path(&config.wfb_key, "WFB key")?;
         require_existing_path(&config.wfb_tx_bin, "wfb_tx binary")?;
@@ -2190,6 +2258,7 @@ impl ManagedWfbStreamsHandle {
             tunnel_report,
             startup_degradations,
             startup_settle: config.startup_settle,
+            restart_config,
         })
     }
 
@@ -2425,6 +2494,21 @@ impl LinkHandle for ManagedWfbStreamsHandle {
         self.radio_handle.request_stop()?;
         let _ = self.terminate_children()?;
         Ok(())
+    }
+
+    fn kick_rx(&self) -> Result<()> {
+        self.radio_handle.kick_rx()
+    }
+
+    fn restart(&mut self, ready_timeout: Duration) -> Result<LinkReady> {
+        // Reuse the existing teardown path: terminate helpers, stop the radio
+        // runtime, and join its thread before starting fresh (the USB device
+        // is exclusive, so the old runtime must be fully stopped first).
+        self.radio_handle.request_stop()?;
+        let _ = self.terminate_children();
+        let _ = self.radio_handle.stop_and_join_runtime();
+        *self = Self::start(self.restart_config.clone())?;
+        self.wait_ready(ready_timeout)
     }
 
     fn join(self: Box<Self>) -> Result<LinkReport> {
@@ -3852,6 +3936,109 @@ mod tests {
         assert!(config.execution_inputs.external_stop_requested.is_none());
     }
 
+    struct MinimalLinkHandle {
+        endpoints: LinkEndpoints,
+    }
+
+    impl LinkHandle for MinimalLinkHandle {
+        fn endpoints(&self) -> &LinkEndpoints {
+            &self.endpoints
+        }
+
+        fn wait_ready(&self, timeout: Duration) -> Result<LinkReady> {
+            Err(LinkError::ReadyTimeout(timeout))
+        }
+
+        fn health(&self) -> Result<LinkHealth> {
+            Err(LinkError::UnsupportedBackend("no health"))
+        }
+
+        fn request_stop(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn join(self: Box<Self>) -> Result<LinkReport> {
+            Err(LinkError::JoinFailed)
+        }
+    }
+
+    #[test]
+    fn link_handle_recovery_api_defaults_to_unsupported() {
+        let mut handle = MinimalLinkHandle {
+            endpoints: LinkEndpoints::empty(),
+        };
+
+        assert!(matches!(
+            handle.kick_rx(),
+            Err(LinkError::UnsupportedBackend(_))
+        ));
+        assert!(matches!(
+            handle.restart(Duration::from_millis(1)),
+            Err(LinkError::UnsupportedBackend(_))
+        ));
+    }
+
+    #[test]
+    fn userspace_radio_kick_rx_sets_runtime_kick_flag() {
+        let config =
+            UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
+
+        let handle = UserspaceRadioHandle::start(config).expect("start userspace radio handle");
+        assert!(!handle.rx_kick_requested.load(Ordering::SeqCst));
+
+        handle.kick_rx().expect("kick_rx succeeds in any lifecycle");
+        assert!(handle.rx_kick_requested.load(Ordering::SeqCst));
+
+        // kick_rx must not disturb lifecycle: the handle is still joinable.
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join after kick");
+    }
+
+    #[test]
+    fn userspace_radio_start_wires_kick_flag_into_execution_inputs() {
+        let config =
+            UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
+
+        let handle = UserspaceRadioHandle::start(config).expect("start userspace radio handle");
+        // The restart configuration snapshot must not alias the live flags:
+        // a restarted runtime gets fresh stop/kick flags.
+        assert!(handle
+            .restart_config
+            .execution_inputs
+            .external_rx_kick_requested
+            .is_none());
+        assert!(handle.join_handle.is_some());
+
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join");
+    }
+
+    #[test]
+    fn userspace_radio_restart_replaces_runtime_thread() {
+        let config =
+            UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
+
+        let mut handle = UserspaceRadioHandle::start(config).expect("start userspace radio");
+        let old_stop_flag = Arc::clone(&handle.stop_requested);
+        let old_kick_flag = Arc::clone(&handle.rx_kick_requested);
+
+        // Without hardware the runtime exits quickly, so restart() reaches
+        // wait_ready and reports the backend exiting; the teardown + fresh
+        // start path must still have run.
+        let result = handle.restart(Duration::from_millis(200));
+        assert!(result.is_err(), "restart cannot reach Ready without radio");
+
+        // The old runtime was told to stop and joined; the handle now owns a
+        // fresh runtime thread with fresh stop/kick flags.
+        assert!(old_stop_flag.load(Ordering::SeqCst));
+        assert!(!Arc::ptr_eq(&old_stop_flag, &handle.stop_requested));
+        assert!(!Arc::ptr_eq(&old_kick_flag, &handle.rx_kick_requested));
+        assert!(handle.join_handle.is_some());
+
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join after restart attempt");
+    }
+
     #[test]
     fn userspace_radio_rejects_raw_application_streams_before_start() {
         let mut config =
@@ -4508,10 +4695,15 @@ mod tests {
             endpoints: endpoints.clone(),
             startup_degraded_streams: Vec::new(),
             stop_requested: Arc::clone(&stop_requested),
-            join_handle,
+            rx_kick_requested: Arc::new(AtomicBool::new(false)),
+            join_handle: Some(join_handle),
             ready_file: unique_runtime_artifact_path("test-ready"),
             health_file: unique_runtime_artifact_path("test-health"),
             ready_poll_interval: Duration::from_millis(1),
+            restart_config: UserspaceRadioConfig::from_runtime_parts(
+                fixture_runtime_config(),
+                Default::default(),
+            ),
         };
 
         assert!(!stop_requested.load(Ordering::SeqCst));
