@@ -314,6 +314,11 @@ for aggregate and per-stream RX signal quality.
   available for the current macOS plus Linux-peer bench; the combined stream
   plus tunnel gate still needs to be added.
 - `UserspaceRadioBackend` accepts WFB distributor/aggregator datagrams only.
+- macOS TX rewrites WFB data frames to management type (`0x40`) unconditionally
+  so they radiate over the air (RTL8812AU data frames are accepted by USB but
+  do not appear OTA). The older opt-in action-frame carrier
+  (`ARC_WFB_TX_CARRIER=action`) is superseded by this always-on shim and is no
+  longer required; it remains only for compatibility.
 - Tunnel helpers may need elevated privileges for macOS `utun` creation.
 - The old Python `utun` helper is kept only under `scripts/development/` as a
   bring-up fallback; the default tunnel path is the Rust `wfb-tun-macos`

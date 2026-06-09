@@ -2499,6 +2499,12 @@ where
     }
 }
 
+/// SUPERSEDED: the opt-in action-frame TX carrier (`ARC_WFB_TX_CARRIER=action`)
+/// is superseded by the always-on management-frame shim in
+/// `radio_core::rtl8812au::build_tx_packet`, which unconditionally rewrites WFB
+/// data frames to management type (0x40) on the macOS TX path so they radiate
+/// over the air. The action carrier remains in the tree for compatibility but
+/// is no longer required; removing it is a follow-up.
 fn production_action_carrier_enabled() -> bool {
     matches!(
         std::env::var("ARC_WFB_TX_CARRIER")
