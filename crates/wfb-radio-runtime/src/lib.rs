@@ -7531,6 +7531,93 @@ where
     run_rtl8812au_monitor_opmode(&registers, counters).map(|_| ())
 }
 
+/// Environment variable naming a directory that takes precedence for radio
+/// init assets (firmware image, Realtek init-table sources).
+pub const PRODUCTION_ASSET_DIR_ENV: &str = "ARC_WFB_ASSET_DIR";
+
+/// Per-user application support directory used as the stable home for radio
+/// init assets: `~/Library/Application Support/arc-wfb` on macOS (other Unix
+/// platforms use `~/.local/share/arc-wfb`). Unlike `/tmp`, this directory
+/// survives a reboot, so first launch after a macOS restart does not fail
+/// with missing firmware/init tables.
+pub fn production_asset_app_support_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    let home = PathBuf::from(home);
+    if cfg!(target_os = "macos") {
+        Some(home.join("Library/Application Support/arc-wfb"))
+    } else {
+        Some(home.join(".local/share/arc-wfb"))
+    }
+}
+
+/// Resolve a radio init asset path from stable locations before falling back
+/// to the configured legacy location.
+///
+/// Resolution order for paths under `/tmp` (the legacy staging area macOS
+/// purges on reboot):
+/// 1. `$ARC_WFB_ASSET_DIR/<relative path>`
+/// 2. `~/Library/Application Support/arc-wfb/<relative path>`
+/// 3. the configured `/tmp` path itself
+///
+/// When the asset is found only in `/tmp`, it is copied into the application
+/// support directory (best effort; failures are logged to stderr) so the next
+/// launch after a reboot finds it in the stable location. Paths outside
+/// `/tmp` are returned unchanged.
+pub fn resolve_production_asset_path(configured: &Path) -> PathBuf {
+    resolve_production_asset_path_with(
+        configured,
+        std::env::var_os(PRODUCTION_ASSET_DIR_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        production_asset_app_support_dir(),
+    )
+}
+
+fn resolve_production_asset_path_with(
+    configured: &Path,
+    env_asset_dir: Option<PathBuf>,
+    app_support_dir: Option<PathBuf>,
+) -> PathBuf {
+    let Ok(relative) = configured.strip_prefix("/tmp") else {
+        return configured.to_path_buf();
+    };
+    if let Some(dir) = env_asset_dir {
+        let candidate = dir.join(relative);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(dir) = app_support_dir.as_ref() {
+        let candidate = dir.join(relative);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if configured.is_file() {
+        // Found only in the legacy /tmp location: copy through into the
+        // stable app-support directory so the asset survives the next
+        // reboot. Best effort — the current run proceeds from /tmp.
+        if let Some(dir) = app_support_dir {
+            let destination = dir.join(relative);
+            if let Err(error) = destination
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::copy(configured, &destination).map(|_| ()))
+            {
+                eprintln!(
+                    "wfb-radio-runtime: failed to copy asset {} into stable dir {}: {error}",
+                    configured.display(),
+                    destination.display()
+                );
+            }
+        }
+    }
+    configured.to_path_buf()
+}
+
 /// Resolve the RX liveness watchdog silence window from
 /// `ARC_WFB_RX_SILENCE_REKICK_MS`, falling back to
 /// [`PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS`]. A value of `0` disables the
@@ -14174,8 +14261,9 @@ mod tests {
     use std::{
         cell::RefCell,
         collections::BTreeMap,
+        fs,
         net::{SocketAddr, UdpSocket},
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{atomic::AtomicBool, mpsc, Arc},
         time::Duration,
     };
@@ -18034,6 +18122,119 @@ mod tests {
         );
         assert_eq!(session.counters.usb_bulk_out_writes, 1);
         assert_eq!(session.counters.tx_frames, 1);
+    }
+
+    fn unique_asset_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wfb-asset-test-{label}-{}-{}",
+            std::process::id(),
+            super::runtime_unix_ms()
+        ));
+        fs::create_dir_all(&dir).expect("create asset test dir");
+        dir
+    }
+
+    #[test]
+    fn asset_path_prefers_env_asset_dir() {
+        let env_dir = unique_asset_test_dir("env");
+        let app_dir = unique_asset_test_dir("app");
+        fs::write(env_dir.join("rtl8812aefw.bin"), b"env").expect("write env asset");
+        fs::write(app_dir.join("rtl8812aefw.bin"), b"app").expect("write app asset");
+
+        let resolved = super::resolve_production_asset_path_with(
+            Path::new("/tmp/rtl8812aefw.bin"),
+            Some(env_dir.clone()),
+            Some(app_dir.clone()),
+        );
+
+        assert_eq!(resolved, env_dir.join("rtl8812aefw.bin"));
+        let _ = fs::remove_dir_all(env_dir);
+        let _ = fs::remove_dir_all(app_dir);
+    }
+
+    #[test]
+    fn asset_path_falls_back_to_app_support_dir() {
+        let env_dir = unique_asset_test_dir("env-missing");
+        let app_dir = unique_asset_test_dir("app-present");
+        let nested = app_dir.join("wfb-ref-rtl8812au/hal/phydm/rtl8812a");
+        fs::create_dir_all(&nested).expect("create nested app dir");
+        fs::write(nested.join("halhwimg8812a_mac.c"), b"tables").expect("write app asset");
+
+        let resolved = super::resolve_production_asset_path_with(
+            Path::new("/tmp/wfb-ref-rtl8812au/hal/phydm/rtl8812a/halhwimg8812a_mac.c"),
+            Some(env_dir.clone()),
+            Some(app_dir.clone()),
+        );
+
+        assert_eq!(resolved, nested.join("halhwimg8812a_mac.c"));
+        let _ = fs::remove_dir_all(env_dir);
+        let _ = fs::remove_dir_all(app_dir);
+    }
+
+    #[test]
+    fn asset_path_copies_legacy_tmp_asset_into_app_support_dir() {
+        let app_dir = unique_asset_test_dir("app-copy");
+        let legacy_dir = unique_asset_test_dir("legacy");
+        // Simulate the legacy /tmp staging area with a real file outside
+        // /tmp by exercising the pure resolver on a /tmp path that exists.
+        let legacy_asset = std::env::temp_dir().join(format!(
+            "wfb-asset-copy-{}-{}.bin",
+            std::process::id(),
+            super::runtime_unix_ms()
+        ));
+        fs::write(&legacy_asset, b"legacy").expect("write legacy asset");
+        // macOS std::env::temp_dir() is not literally /tmp, so call the
+        // resolver through a strip-compatible configured path only when the
+        // file really lives under /tmp; otherwise exercise copy-through with
+        // an explicit /tmp file.
+        let configured = PathBuf::from("/tmp").join(
+            legacy_asset
+                .file_name()
+                .expect("legacy asset file name")
+                .to_os_string(),
+        );
+        fs::copy(&legacy_asset, &configured).expect("stage asset under /tmp");
+
+        let resolved = super::resolve_production_asset_path_with(
+            &configured,
+            None,
+            Some(app_dir.clone()),
+        );
+
+        // Current run still uses the legacy path...
+        assert_eq!(resolved, configured);
+        // ...but the asset was copied through to the stable directory.
+        let copied = app_dir.join(configured.strip_prefix("/tmp").expect("tmp prefix"));
+        assert!(copied.is_file(), "asset copied into app-support dir");
+        assert_eq!(fs::read(&copied).expect("read copied"), b"legacy");
+
+        let _ = fs::remove_file(&configured);
+        let _ = fs::remove_file(&legacy_asset);
+        let _ = fs::remove_dir_all(app_dir);
+        let _ = fs::remove_dir_all(legacy_dir);
+    }
+
+    #[test]
+    fn asset_path_outside_tmp_is_unchanged() {
+        let resolved = super::resolve_production_asset_path_with(
+            Path::new("/opt/arc/firmware/rtl8812aefw.bin"),
+            Some(PathBuf::from("/nonexistent-env")),
+            Some(PathBuf::from("/nonexistent-app")),
+        );
+        assert_eq!(resolved, Path::new("/opt/arc/firmware/rtl8812aefw.bin"));
+    }
+
+    #[test]
+    fn asset_path_missing_everywhere_returns_configured_path() {
+        let resolved = super::resolve_production_asset_path_with(
+            Path::new("/tmp/wfb-asset-test-definitely-missing.bin"),
+            Some(PathBuf::from("/nonexistent-env")),
+            Some(PathBuf::from("/nonexistent-app")),
+        );
+        assert_eq!(
+            resolved,
+            Path::new("/tmp/wfb-asset-test-definitely-missing.bin")
+        );
     }
 
     #[test]
