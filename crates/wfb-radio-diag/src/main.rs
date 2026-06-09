@@ -23535,6 +23535,7 @@ fn radio_run_runtime_config_from_resolved(
         tx_binds: args.tx_binds.clone(),
         duration_ms: args.duration_ms,
         rx_timeout_ms: args.rx_timeout_ms,
+        rx_silence_rekick_ms: wfb_radio_runtime::production_rx_silence_rekick_ms_from_env(),
         tx_burst_limit: args.tx_burst_limit,
         tx_min_interval_us: args.tx_min_interval_us,
         airtime_schedule: ProductionRuntimeAirtimeSchedule::continuous(),
@@ -23708,6 +23709,7 @@ fn radio_run_execution_inputs(
         heartbeat_led: args.heartbeat_led.to_config(),
         process_signal_stop: false,
         external_stop_requested: None,
+        external_rx_kick_requested: None,
     };
     Ok((inputs, init_assets))
 }
@@ -24303,6 +24305,8 @@ fn runtime_flow_report(args: RuntimeFlowArgs) -> RuntimeFlowReport {
             extension_frames: bridge.rx.extension_frames,
             wfb_channel_observations: Vec::new(),
             last_rx_unix_ms: None,
+            rx_rekick_count: 0,
+            last_rekick_unix_ms: None,
         },
         tx: RuntimeFlowTxTelemetry {
             ingress_datagrams_received: bridge.datagrams_received,

@@ -3425,6 +3425,7 @@ mod tests {
             tx_binds: vec!["127.0.0.1:5601".parse().expect("tx bind")],
             duration_ms: 0,
             rx_timeout_ms: 20,
+            rx_silence_rekick_ms: 5_000,
             tx_burst_limit: 8,
             tx_min_interval_us: 400,
             max_datagrams: 0,

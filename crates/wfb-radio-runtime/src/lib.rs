@@ -58,6 +58,9 @@ pub const PRODUCTION_TX_SOCKET_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
 pub const PRODUCTION_TX_RECEIVE_TIMEOUT: Duration = Duration::from_millis(100);
 pub const RUNTIME_RX_SIGNAL_STALE_AFTER_MS: u64 = 3_000;
 pub const PRODUCTION_RUNTIME_HEALTH_SNAPSHOT_INTERVAL_MS: u64 = 1_000;
+pub const PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS: u64 = 5_000;
+pub const PRODUCTION_RX_REKICK_MIN_INTERVAL_MS: u64 = 5_000;
+const PRODUCTION_RX_SILENCE_REKICK_ENV: &str = "ARC_WFB_RX_SILENCE_REKICK_MS";
 pub const PRODUCTION_TX_PRIORITY_QUEUE_CAPACITY: usize = 1024;
 pub const PRODUCTION_TX_NORMAL_QUEUE_CAPACITY: usize = 256;
 const PRODUCTION_TX_PRIORITY_RADIO_PORTS_ENV: &str = "ARC_WFB_TX_PRIORITY_RADIO_PORTS";
@@ -636,6 +639,8 @@ pub struct RuntimeFlowRxTelemetry {
     pub extension_frames: u64,
     pub wfb_channel_observations: Vec<RuntimeWfbChannelObservation>,
     pub last_rx_unix_ms: Option<u64>,
+    pub rx_rekick_count: u64,
+    pub last_rekick_unix_ms: Option<u64>,
 }
 
 impl RuntimeFlowRxTelemetry {
@@ -2547,6 +2552,12 @@ pub struct ProductionRuntimeFlowConfig {
     pub tx_binds: Vec<SocketAddr>,
     pub duration_ms: u64,
     pub rx_timeout_ms: u64,
+    /// RX liveness watchdog: silence window (ms) after which the RX startup
+    /// kick is re-sent while the runtime is Ready. `0` disables the watchdog.
+    /// Defaults to [`PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS`]; overridable via
+    /// the `ARC_WFB_RX_SILENCE_REKICK_MS` environment variable (see
+    /// [`production_rx_silence_rekick_ms_from_env`]).
+    pub rx_silence_rekick_ms: u64,
     pub tx_burst_limit: u32,
     pub tx_min_interval_us: u64,
     pub max_datagrams: u32,
@@ -2602,6 +2613,11 @@ pub struct ProductionRuntimeFlowExecutionInputs {
     pub heartbeat_led: LedHeartbeatConfig,
     pub process_signal_stop: bool,
     pub external_stop_requested: Option<Arc<AtomicBool>>,
+    /// When set, a consumer can request an RX kick TX from outside the
+    /// runtime loop (e.g. `wfb-link`'s `kick_rx()`): the loop swaps the flag
+    /// to `false` and submits the same RX startup kick frame the liveness
+    /// watchdog uses, subject to the same minimum interval between kicks.
+    pub external_rx_kick_requested: Option<Arc<AtomicBool>>,
 }
 
 impl ProductionRuntimeFlowExecutionInputs {
@@ -7175,6 +7191,10 @@ where
     let mut health_snapshot_cadence = ProductionRuntimeHealthSnapshotCadence::new(
         Duration::from_millis(PRODUCTION_RUNTIME_HEALTH_SNAPSHOT_INTERVAL_MS),
     );
+    let mut rx_watchdog = ProductionRuntimeRxLivenessWatchdog::new(
+        config.rx_silence_rekick_ms,
+        std::time::Instant::now(),
+    );
     let loop_outcome = run_production_bridge_loop(
         ProductionRuntimeBridgeLoopRunConfig::from_bounds(
             config.duration_ms,
@@ -7287,6 +7307,27 @@ where
                     }
                 }
                 ProductionRuntimeBridgeLoopStep::ReadRx { timeout } => {
+                    // RX liveness watchdog + consumer-requested kicks. The
+                    // loop only runs after the Ready marker, so lifecycle is
+                    // Ready here. Kick submission is best-effort: a failed
+                    // kick TX must never abort the bridge loop.
+                    let external_kick_requested = inputs
+                        .external_rx_kick_requested
+                        .as_ref()
+                        .is_some_and(|flag| flag.swap(false, Ordering::SeqCst));
+                    let kick_now = std::time::Instant::now();
+                    if rx_watchdog.should_rekick(kick_now, true)
+                        || (external_kick_requested && rx_watchdog.kick_allowed(kick_now))
+                    {
+                        let kick_result = {
+                            let mut session = session_cell.borrow_mut();
+                            apply_production_runtime_rx_startup_kick(&mut **session, &config)
+                        };
+                        rx_watchdog.record_kick(kick_now);
+                        rx.rx_rekick_count = rx_watchdog.rekick_count();
+                        rx.last_rekick_unix_ms = Some(runtime_unix_ms());
+                        drop(kick_result);
+                    }
                     let read_result = {
                         let mut session = session_cell.borrow_mut();
                         session.read_rx_packets(config.channel, &mut rx_buf, timeout)
@@ -7307,6 +7348,7 @@ where
                         }
                         Ok(read) => {
                             rx.buffers_read = rx.buffers_read.saturating_add(1);
+                            rx_watchdog.record_rx(std::time::Instant::now());
                             match process_production_rx_packet_outcomes(
                                 &read.packets,
                                 &mut rx_forwards,
@@ -7487,6 +7529,86 @@ where
 {
     let registers = Rtl8812auRegisterAccess::new(transport);
     run_rtl8812au_monitor_opmode(&registers, counters).map(|_| ())
+}
+
+/// Resolve the RX liveness watchdog silence window from
+/// `ARC_WFB_RX_SILENCE_REKICK_MS`, falling back to
+/// [`PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS`]. A value of `0` disables the
+/// watchdog.
+pub fn production_rx_silence_rekick_ms_from_env() -> u64 {
+    std::env::var(PRODUCTION_RX_SILENCE_REKICK_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS)
+}
+
+/// Pure trigger/rate-limit state for the RX liveness watchdog.
+///
+/// The production bridge loop records every observed RX frame via
+/// [`Self::record_rx`]; when no RX frame has been observed for the configured
+/// silence window while the runtime lifecycle is Ready, [`Self::should_rekick`]
+/// requests a re-send of the RX startup kick. Kicks (watchdog-triggered or
+/// externally requested) are rate-limited to a minimum interval and counted so
+/// the health snapshot can expose `rx_rekick_count` / `last_rekick_unix_ms`.
+#[derive(Debug, Clone)]
+pub struct ProductionRuntimeRxLivenessWatchdog {
+    silence_window: Duration,
+    min_kick_interval: Duration,
+    last_rx_at: std::time::Instant,
+    last_kick_at: Option<std::time::Instant>,
+    rekick_count: u64,
+}
+
+impl ProductionRuntimeRxLivenessWatchdog {
+    pub fn new(silence_window_ms: u64, started_at: std::time::Instant) -> Self {
+        Self {
+            silence_window: Duration::from_millis(silence_window_ms),
+            min_kick_interval: Duration::from_millis(PRODUCTION_RX_REKICK_MIN_INTERVAL_MS),
+            last_rx_at: started_at,
+            last_kick_at: None,
+            rekick_count: 0,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.silence_window.is_zero()
+    }
+
+    /// Record an observed RX frame; resets the silence window.
+    pub fn record_rx(&mut self, now: std::time::Instant) {
+        self.last_rx_at = now;
+    }
+
+    /// Whether the rate limit allows submitting a kick at `now` (minimum
+    /// interval between kicks, watchdog-triggered or external).
+    pub fn kick_allowed(&self, now: std::time::Instant) -> bool {
+        self.last_kick_at.map_or(true, |last| {
+            now.saturating_duration_since(last) >= self.min_kick_interval
+        })
+    }
+
+    /// Whether the watchdog should re-send the RX startup kick: lifecycle is
+    /// Ready, RX has been silent past the window, and the rate limit allows
+    /// another kick.
+    pub fn should_rekick(&self, now: std::time::Instant, lifecycle_ready: bool) -> bool {
+        if !lifecycle_ready || !self.enabled() {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_rx_at) < self.silence_window {
+            return false;
+        }
+        self.kick_allowed(now)
+    }
+
+    /// Record a submitted kick (attempted, regardless of submit outcome).
+    pub fn record_kick(&mut self, now: std::time::Instant) {
+        self.last_kick_at = Some(now);
+        self.rekick_count = self.rekick_count.saturating_add(1);
+    }
+
+    pub fn rekick_count(&self) -> u64 {
+        self.rekick_count
+    }
 }
 
 fn apply_production_runtime_rx_startup_kick<T>(
@@ -15555,6 +15677,8 @@ mod tests {
             extension_frames: 5,
             wfb_channel_observations: Vec::new(),
             last_rx_unix_ms: Some(1234),
+            rx_rekick_count: 0,
+            last_rekick_unix_ms: None,
         };
         let tx = RuntimeFlowTxTelemetry {
             ingress_datagrams_received: 5,
@@ -15599,6 +15723,7 @@ mod tests {
             tx_binds: vec!["127.0.0.1:5601".parse().expect("tx bind")],
             duration_ms: 10_000,
             rx_timeout_ms: 20,
+            rx_silence_rekick_ms: super::PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS,
             tx_burst_limit: 8,
             tx_min_interval_us: 0,
             max_datagrams: 0,
@@ -17909,6 +18034,70 @@ mod tests {
         );
         assert_eq!(session.counters.usb_bulk_out_writes, 1);
         assert_eq!(session.counters.tx_frames, 1);
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_does_not_kick_under_fresh_rx() {
+        let start = std::time::Instant::now();
+        let mut watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(5_000, start);
+        let now = start + Duration::from_millis(6_000);
+        watchdog.record_rx(now - Duration::from_millis(100));
+        assert!(!watchdog.should_rekick(now, true));
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_kicks_at_silence_threshold() {
+        let start = std::time::Instant::now();
+        let mut watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(5_000, start);
+        watchdog.record_rx(start);
+        let before_threshold = start + Duration::from_millis(4_999);
+        assert!(!watchdog.should_rekick(before_threshold, true));
+        let at_threshold = start + Duration::from_millis(5_000);
+        assert!(watchdog.should_rekick(at_threshold, true));
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_rate_limits_between_kicks() {
+        let start = std::time::Instant::now();
+        let mut watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(5_000, start);
+        let first_kick_at = start + Duration::from_millis(5_000);
+        assert!(watchdog.should_rekick(first_kick_at, true));
+        watchdog.record_kick(first_kick_at);
+        assert_eq!(watchdog.rekick_count(), 1);
+
+        let still_limited = first_kick_at + Duration::from_millis(4_999);
+        assert!(!watchdog.should_rekick(still_limited, true));
+        assert!(!watchdog.kick_allowed(still_limited));
+
+        let limit_elapsed = first_kick_at + Duration::from_millis(5_000);
+        assert!(watchdog.should_rekick(limit_elapsed, true));
+        assert!(watchdog.kick_allowed(limit_elapsed));
+        watchdog.record_kick(limit_elapsed);
+        assert_eq!(watchdog.rekick_count(), 2);
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_does_not_kick_when_lifecycle_not_ready() {
+        let start = std::time::Instant::now();
+        let watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(5_000, start);
+        let silent = start + Duration::from_millis(60_000);
+        assert!(!watchdog.should_rekick(silent, false));
+        assert!(watchdog.should_rekick(silent, true));
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_zero_window_disables_rekick() {
+        let start = std::time::Instant::now();
+        let watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(0, start);
+        assert!(!watchdog.enabled());
+        let silent = start + Duration::from_millis(60_000);
+        assert!(!watchdog.should_rekick(silent, true));
+    }
+
+    #[test]
+    fn rx_silence_rekick_default_is_five_seconds() {
+        assert_eq!(super::PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS, 5_000);
+        assert_eq!(super::PRODUCTION_RX_REKICK_MIN_INTERVAL_MS, 5_000);
     }
 
     #[test]

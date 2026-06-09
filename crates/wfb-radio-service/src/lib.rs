@@ -12,7 +12,8 @@ use radio_core::{
 };
 use serde::Deserialize;
 use wfb_radio_runtime::{
-    plan_rtl8812au_efuse_tx_power, run_production_runtime_flow, AndroidUsbHostConfig,
+    plan_rtl8812au_efuse_tx_power, production_rx_silence_rekick_ms_from_env,
+    run_production_runtime_flow, AndroidUsbHostConfig,
     LedHeartbeatConfig, MacosUsbHostConfig, ProductionRuntimeAirtimeMode,
     ProductionRuntimeAirtimeSchedule, ProductionRuntimeFlowConfig,
     ProductionRuntimeFlowExecutionInputs, ProductionRuntimeFlowReport,
@@ -943,6 +944,7 @@ pub fn service_runtime_config_from_resolved(
         tx_binds: resolved.tx_binds.clone(),
         duration_ms: resolved.duration_ms,
         rx_timeout_ms: resolved.rx_timeout_ms,
+        rx_silence_rekick_ms: production_rx_silence_rekick_ms_from_env(),
         tx_burst_limit: resolved.tx_burst_limit,
         tx_min_interval_us: resolved.tx_min_interval_us,
         max_datagrams: resolved.max_datagrams,
@@ -1032,6 +1034,7 @@ pub fn service_runtime_inputs_from_resolved(
         },
         process_signal_stop: true,
         external_stop_requested: None,
+        external_rx_kick_requested: None,
     })
 }
 
