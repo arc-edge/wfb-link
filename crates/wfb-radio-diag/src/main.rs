@@ -23710,6 +23710,8 @@ fn radio_run_execution_inputs(
         process_signal_stop: false,
         external_stop_requested: None,
         external_rx_kick_requested: None,
+        external_retune_requested: None,
+        external_current_channel: None,
     };
     Ok((inputs, init_assets))
 }
@@ -24153,6 +24155,7 @@ fn radio_run_failure_report(
         tx_power_control: None,
         tx_calibration_profile: None,
         rx_startup_kick: None,
+        last_retune: None,
         heartbeat_led: None,
         airtime: wfb_radio_runtime::ProductionRuntimeAirtimeReport {
             schedule: ProductionRuntimeAirtimeSchedule::continuous(),

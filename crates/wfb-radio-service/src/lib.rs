@@ -1036,6 +1036,8 @@ pub fn service_runtime_inputs_from_resolved(
         process_signal_stop: true,
         external_stop_requested: None,
         external_rx_kick_requested: None,
+        external_retune_requested: None,
+        external_current_channel: None,
     })
 }
 

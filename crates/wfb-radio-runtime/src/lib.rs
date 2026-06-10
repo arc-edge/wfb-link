@@ -11,7 +11,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -2618,6 +2618,20 @@ pub struct ProductionRuntimeFlowExecutionInputs {
     /// to `false` and submits the same RX startup kick frame the liveness
     /// watchdog uses, subject to the same minimum interval between kicks.
     pub external_rx_kick_requested: Option<Arc<AtomicBool>>,
+    /// When set, a consumer can request an in-place channel retune from
+    /// outside the runtime loop (e.g. `wfb-link`'s `set_channel()`): `0`
+    /// means no request, any other value is the target channel number. The
+    /// loop swaps the value to `0` in the ReadRx step, validates it against
+    /// the supported-channel registry, reprograms the channel, re-applies TX
+    /// power control, and re-sends the RX startup kick — all without
+    /// restarting the runtime or its helpers. A failed retune leaves the
+    /// radio on the previous channel.
+    pub external_retune_requested: Option<Arc<AtomicU8>>,
+    /// When set, the runtime loop publishes the live channel number here:
+    /// the boot channel before the loop starts, then the new channel after
+    /// each successful retune. Consumers use it to confirm hops and to keep
+    /// restart configurations in lockstep with the live channel.
+    pub external_current_channel: Option<Arc<AtomicU8>>,
 }
 
 impl ProductionRuntimeFlowExecutionInputs {
@@ -2827,6 +2841,21 @@ pub struct ProductionRuntimeRxStartupKickReport {
     pub bytes_written: u64,
 }
 
+/// Outcome of the most recent externally requested in-place channel retune,
+/// surfaced through health snapshots so consumers can confirm (or diagnose)
+/// a hop without restarting the runtime.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ProductionRuntimeRetuneReport {
+    pub requested_channel: u8,
+    pub applied: bool,
+    pub unix_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_sequence_writes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ProductionRuntimeFlowExecutionReport {
@@ -2879,6 +2908,8 @@ pub struct ProductionRuntimeFlowReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rx_startup_kick: Option<ProductionRuntimeRxStartupKickReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_retune: Option<ProductionRuntimeRetuneReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub heartbeat_led: Option<ProductionRuntimeHeartbeatLedReport>,
     pub airtime: ProductionRuntimeAirtimeReport,
     pub receiver_backed_validation_required: bool,
@@ -2916,6 +2947,7 @@ impl ProductionRuntimeFlowReport {
             tx_power_control: execution.tx_power_control,
             tx_calibration_profile: execution.tx_calibration_profile,
             rx_startup_kick: execution.rx_startup_kick,
+            last_retune: None,
             heartbeat_led: execution.heartbeat_led,
             airtime: execution.airtime,
             receiver_backed_validation_required: execution.receiver_backed_validation_required,
@@ -2954,6 +2986,7 @@ impl ProductionRuntimeFlowReport {
             tx_power_control: None,
             tx_calibration_profile: None,
             rx_startup_kick: None,
+            last_retune: None,
             heartbeat_led: None,
             airtime: ProductionRuntimeAirtimeReport::idle(config.airtime_schedule),
             receiver_backed_validation_required: !config.calibration_profile.is_default(),
@@ -3003,6 +3036,8 @@ pub struct ProductionRuntimeServiceHealth {
     pub endpoints: Option<UsbEndpoints>,
     pub channel: Option<Channel>,
     pub bandwidth: Bandwidth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_retune: Option<ProductionRuntimeRetuneReport>,
     pub duration_ms: u64,
     pub ready_file: Option<PathBuf>,
     pub health_file: Option<PathBuf>,
@@ -3044,6 +3079,7 @@ impl ProductionRuntimeServiceHealth {
             endpoints: None,
             channel: Some(config.channel),
             bandwidth: config.bandwidth,
+            last_retune: None,
             duration_ms: config.duration_ms,
             ready_file: config.ready_file.clone(),
             health_file: config.health_file.clone(),
@@ -3084,6 +3120,7 @@ impl ProductionRuntimeServiceHealth {
             endpoints: report.endpoints.clone(),
             channel: report.channel,
             bandwidth: report.bandwidth,
+            last_retune: report.last_retune.clone(),
             duration_ms: report.duration_ms,
             ready_file: report.ready_file.clone(),
             health_file,
@@ -3148,6 +3185,7 @@ impl ProductionRuntimeHealthSnapshotCadence {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn maybe_write_running_production_health<T>(
     config: &ProductionRuntimeFlowConfig,
     session: &RuntimeRadioSession<T>,
@@ -3155,6 +3193,8 @@ fn maybe_write_running_production_health<T>(
     pre_loop: &ProductionRuntimePreLoopReports,
     rx: &RuntimeFlowRxTelemetry,
     tx: &RuntimeFlowTxTelemetry,
+    current_channel: Channel,
+    last_retune: Option<&ProductionRuntimeRetuneReport>,
     cadence: &mut ProductionRuntimeHealthSnapshotCadence,
 ) {
     if config.health_file.is_none() {
@@ -3163,7 +3203,7 @@ fn maybe_write_running_production_health<T>(
     if !cadence.should_write(std::time::Instant::now()) {
         return;
     }
-    let report = production_runtime_flow_report_from_state(
+    let mut report = production_runtime_flow_report_from_state(
         config,
         session,
         "running",
@@ -3175,6 +3215,10 @@ fn maybe_write_running_production_health<T>(
         ProductionRuntimeFlowResult::Pass,
         None,
     );
+    // Running snapshots report the live channel, which can diverge from the
+    // boot channel after an in-place retune.
+    report.channel = Some(current_channel);
+    report.last_retune = last_retune.cloned();
     let health = ProductionRuntimeServiceHealth::from_report(
         &report,
         ProductionRuntimeServiceLifecycle::Running,
@@ -6860,7 +6904,7 @@ where
 }
 
 pub fn run_production_runtime_flow_with_session<T, F>(
-    config: ProductionRuntimeFlowConfig,
+    mut config: ProductionRuntimeFlowConfig,
     inputs: ProductionRuntimeFlowExecutionInputs,
     session: &mut RuntimeRadioSession<T>,
     mut run_phase: F,
@@ -6916,6 +6960,9 @@ where
         .rtl8812au_init
         .as_ref()
         .expect("validated production runtime inputs include init assets");
+    if let Some(live_channel) = inputs.external_current_channel.as_ref() {
+        live_channel.store(config.channel.number, Ordering::SeqCst);
+    }
     let init_config = RuntimeSameSessionInitConfig {
         init_order: init_inputs.init_order,
         channel: config.channel,
@@ -7041,7 +7088,7 @@ where
         }
     }
     if !validation.wfb_loop.rx_forwards.is_empty() {
-        match apply_production_runtime_rx_startup_kick(session, &config) {
+        match apply_production_runtime_rx_startup_kick(session, config.channel, config.bandwidth) {
             Ok(report) => {
                 pre_loop.rx_startup_kick = Some(report);
             }
@@ -7195,6 +7242,11 @@ where
         config.rx_silence_rekick_ms,
         std::time::Instant::now(),
     );
+    // The live channel: starts at the boot channel and follows successful
+    // in-place retunes. Feeds TX descriptor config, RX radiotap annotation,
+    // watchdog kicks, and health snapshots.
+    let mut current_channel = config.channel;
+    let mut last_retune: Option<ProductionRuntimeRetuneReport> = None;
     let loop_outcome = run_production_bridge_loop(
         ProductionRuntimeBridgeLoopRunConfig::from_bounds(
             config.duration_ms,
@@ -7227,7 +7279,7 @@ where
                                     &mut **session,
                                     &queued,
                                     ProductionRuntimeBridgeTxConfig {
-                                        channel: config.channel,
+                                        channel: current_channel,
                                         channel_bandwidth: config.bandwidth,
                                         overrides: ProductionRuntimeBridgeTxOverrides::default(),
                                     },
@@ -7262,6 +7314,8 @@ where
                                         &pre_loop,
                                         &rx,
                                         &tx,
+                                        current_channel,
+                                        last_retune.as_ref(),
                                         &mut health_snapshot_cadence,
                                     );
                                     Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
@@ -7292,6 +7346,8 @@ where
                                         &pre_loop,
                                         &rx,
                                         &tx,
+                                        current_channel,
+                                        last_retune.as_ref(),
                                         &mut health_snapshot_cadence,
                                     );
                                     Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
@@ -7307,6 +7363,73 @@ where
                     }
                 }
                 ProductionRuntimeBridgeLoopStep::ReadRx { timeout } => {
+                    // Consumer-requested in-place retune, serviced before the
+                    // watchdog so the post-retune kick and liveness reset use
+                    // the new channel. Fail-safe: a failed retune logs loudly
+                    // and leaves the radio on the previous channel; the
+                    // bridge loop never aborts on a retune error.
+                    let retune_requested = inputs
+                        .external_retune_requested
+                        .as_ref()
+                        .map_or(0, |request| request.swap(0, Ordering::SeqCst));
+                    if retune_requested != 0 && retune_requested != current_channel.number {
+                        let retune_result = production_runtime_validate_retune_channel(
+                            retune_requested,
+                            config.bandwidth,
+                        )
+                        .and_then(|channel| {
+                            let mut session = session_cell.borrow_mut();
+                            production_runtime_retune(
+                                &mut **session,
+                                init_inputs,
+                                &inputs.tx_power_control,
+                                channel,
+                                config.bandwidth,
+                            )
+                            .map(|outcome| (channel, outcome))
+                        });
+                        let retune_unix_ms = runtime_unix_ms();
+                        match retune_result {
+                            Ok((channel, outcome)) => {
+                                current_channel = channel;
+                                if let Some(live_channel) = inputs.external_current_channel.as_ref()
+                                {
+                                    live_channel.store(channel.number, Ordering::SeqCst);
+                                }
+                                // The retune submitted its own RX kick; reset
+                                // the watchdog so silence is measured from
+                                // the hop, not the pre-hop stream.
+                                let retune_now = std::time::Instant::now();
+                                rx_watchdog.record_kick(retune_now);
+                                rx_watchdog.record_rx(retune_now);
+                                rx.rx_rekick_count = rx_watchdog.rekick_count();
+                                rx.last_rekick_unix_ms = Some(retune_unix_ms);
+                                last_retune = Some(ProductionRuntimeRetuneReport {
+                                    requested_channel: retune_requested,
+                                    applied: true,
+                                    unix_ms: retune_unix_ms,
+                                    channel_sequence_writes: Some(outcome.channel_sequence_writes),
+                                    error: None,
+                                });
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "wfb-radio-runtime: in-place retune to channel {} failed ({}: {}); staying on channel {}",
+                                    retune_requested,
+                                    error.code,
+                                    error.message,
+                                    current_channel.number
+                                );
+                                last_retune = Some(ProductionRuntimeRetuneReport {
+                                    requested_channel: retune_requested,
+                                    applied: false,
+                                    unix_ms: retune_unix_ms,
+                                    channel_sequence_writes: None,
+                                    error: Some(format!("{}: {}", error.code, error.message)),
+                                });
+                            }
+                        }
+                    }
                     // RX liveness watchdog + consumer-requested kicks. The
                     // loop only runs after the Ready marker, so lifecycle is
                     // Ready here. Kick submission is best-effort: a failed
@@ -7321,7 +7444,11 @@ where
                     {
                         let kick_result = {
                             let mut session = session_cell.borrow_mut();
-                            apply_production_runtime_rx_startup_kick(&mut **session, &config)
+                            apply_production_runtime_rx_startup_kick(
+                                &mut **session,
+                                current_channel,
+                                config.bandwidth,
+                            )
                         };
                         rx_watchdog.record_kick(kick_now);
                         rx.rx_rekick_count = rx_watchdog.rekick_count();
@@ -7330,7 +7457,7 @@ where
                     }
                     let read_result = {
                         let mut session = session_cell.borrow_mut();
-                        session.read_rx_packets(config.channel, &mut rx_buf, timeout)
+                        session.read_rx_packets(current_channel, &mut rx_buf, timeout)
                     };
                     match read_result {
                         Ok(read) if read.bytes_read == 0 => {
@@ -7342,6 +7469,8 @@ where
                                 &pre_loop,
                                 &rx,
                                 &tx,
+                                current_channel,
+                                last_retune.as_ref(),
                                 &mut health_snapshot_cadence,
                             );
                             Ok(ProductionRuntimeBridgeLoopStepOutcome::RxRead)
@@ -7376,6 +7505,8 @@ where
                                         &pre_loop,
                                         &rx,
                                         &tx,
+                                        current_channel,
+                                        last_retune.as_ref(),
                                         &mut health_snapshot_cadence,
                                     );
                                     Ok(ProductionRuntimeBridgeLoopStepOutcome::RxRead)
@@ -7392,6 +7523,8 @@ where
                                 &pre_loop,
                                 &rx,
                                 &tx,
+                                current_channel,
+                                last_retune.as_ref(),
                                 &mut health_snapshot_cadence,
                             );
                             Ok(ProductionRuntimeBridgeLoopStepOutcome::RxTimeout)
@@ -7415,6 +7548,9 @@ where
         },
     );
     let session = session_cell.into_inner();
+    // Exit reports and health reflect the live channel, which can diverge
+    // from the boot channel after an in-place retune.
+    config.channel = current_channel;
     heartbeat.turn_off(&&session.transport);
     let heartbeat_led = Some(ProductionRuntimeHeartbeatLedReport {
         enabled: heartbeat.config().enabled,
@@ -7434,7 +7570,7 @@ where
                 .sum();
             apply_production_runtime_tx_telemetry(&mut tx, &bridge_counters, &submit_counters);
             apply_production_runtime_tx_ingress_telemetry(&mut tx, tx_receiver.telemetry());
-            return production_runtime_flow_report_from_state_with_health(
+            return production_runtime_flow_report_from_state_with_airtime_and_health(
                 &config,
                 session,
                 "not_started",
@@ -7443,6 +7579,8 @@ where
                 heartbeat_led,
                 rx,
                 tx,
+                ProductionRuntimeAirtimeReport::idle(config.airtime_schedule),
+                last_retune,
                 ProductionRuntimeFlowResult::Fail,
                 Some(error),
             );
@@ -7471,6 +7609,7 @@ where
             tx_allowed_iterations: loop_outcome.airtime_tx_allowed_iterations,
             tx_gated_iterations: loop_outcome.airtime_tx_gated_iterations,
         },
+        last_retune,
         ProductionRuntimeFlowResult::Pass,
         None,
     )
@@ -7700,7 +7839,8 @@ impl ProductionRuntimeRxLivenessWatchdog {
 
 fn apply_production_runtime_rx_startup_kick<T>(
     session: &mut RuntimeRadioSession<T>,
-    config: &ProductionRuntimeFlowConfig,
+    channel: Channel,
+    channel_bandwidth: Bandwidth,
 ) -> Result<ProductionRuntimeRxStartupKickReport, RuntimeRadioError>
 where
     T: UsbBulkTransfer,
@@ -7708,7 +7848,7 @@ where
     let tx_options = TxOptions {
         rate: TxRate::Ofdm6m,
         bandwidth: Bandwidth::Mhz20,
-        channel_bandwidth: Some(config.bandwidth),
+        channel_bandwidth: Some(channel_bandwidth),
         queue: TxQueue::Mgnt,
         retries: 0,
         no_retry: true,
@@ -7718,7 +7858,7 @@ where
     let mut counters = TxSubmitCounters::default();
     session.submit_80211_frame(
         &PRODUCTION_RX_STARTUP_KICK_FRAME,
-        config.channel,
+        channel,
         tx_options,
         &mut counters,
     )?;
@@ -7730,6 +7870,77 @@ where
         submitted: counters.submitted,
         failed: counters.failed,
         bytes_written: counters.bytes_written,
+    })
+}
+
+/// Validate an externally requested retune target against the supported
+/// channel registry and the running bandwidth before any RF register is
+/// touched: a corrupt hop request must never brick the RF state.
+fn production_runtime_validate_retune_channel(
+    number: u8,
+    bandwidth: Bandwidth,
+) -> Result<Channel, RuntimeRadioError> {
+    let channel = Channel::from_number(number).map_err(|error| {
+        RuntimeRadioError::new(
+            "invalid_retune_channel",
+            format!("invalid retune channel: {error}"),
+        )
+    })?;
+    if !channel.supports_bandwidth(bandwidth) {
+        return Err(RuntimeRadioError::new(
+            "unsupported_retune_bandwidth",
+            format!(
+                "channel {} does not support {} MHz bandwidth",
+                channel.number,
+                bandwidth.mhz()
+            ),
+        ));
+    }
+    Ok(channel)
+}
+
+#[derive(Debug)]
+struct ProductionRuntimeRetuneOutcome {
+    channel_sequence_writes: usize,
+}
+
+/// In-place mid-session channel retune: reprogram the channel/bandwidth
+/// registers (the band switch short-circuits within-band), re-apply TX power
+/// control so no channel comes up at the PHY default power, and re-send the
+/// RX startup kick on the new channel to wake RX DMA. The caller owns
+/// fail-safe semantics: on error the loop stays on the previous channel.
+fn production_runtime_retune<T>(
+    session: &mut RuntimeRadioSession<T>,
+    init_inputs: &ProductionRuntimeRtl8812auInitInputs,
+    tx_power_control: &ProductionRuntimeTxPowerControlInput,
+    channel: Channel,
+    bandwidth: Bandwidth,
+) -> Result<ProductionRuntimeRetuneOutcome, RuntimeRadioError>
+where
+    T: UsbBulkTransfer,
+    for<'a> &'a T: Rtl8812auUsbTransport,
+{
+    let channel_sequence_writes = {
+        let registers =
+            Rtl8812auRegisterAccess::new(&session.transport).with_timeout(init_inputs.init_timeout);
+        production_channel_sequence(
+            &registers,
+            &mut session.counters,
+            channel,
+            bandwidth,
+            init_inputs.rfe_type,
+            &init_inputs.radioa_plan,
+            &init_inputs.radiob_plan,
+        )?
+    };
+    apply_production_runtime_tx_power_control(
+        &session.transport,
+        &mut session.counters,
+        tx_power_control,
+    )?;
+    apply_production_runtime_rx_startup_kick(session, channel, bandwidth)?;
+    Ok(ProductionRuntimeRetuneOutcome {
+        channel_sequence_writes,
     })
 }
 
@@ -8024,6 +8235,7 @@ fn production_runtime_flow_report_from_state_with_health<T>(
         rx,
         tx,
         ProductionRuntimeAirtimeReport::idle(config.airtime_schedule),
+        None,
         result,
         error,
     )
@@ -8039,6 +8251,7 @@ fn production_runtime_flow_report_from_state_with_airtime_and_health<T>(
     rx: RuntimeFlowRxTelemetry,
     tx: RuntimeFlowTxTelemetry,
     airtime: ProductionRuntimeAirtimeReport,
+    last_retune: Option<ProductionRuntimeRetuneReport>,
     result: ProductionRuntimeFlowResult,
     error: Option<RuntimeRadioError>,
 ) -> ProductionRuntimeFlowReport {
@@ -8046,7 +8259,7 @@ fn production_runtime_flow_report_from_state_with_airtime_and_health<T>(
         ProductionRuntimeFlowResult::Pass => ProductionRuntimeServiceLifecycle::ExitedPass,
         ProductionRuntimeFlowResult::Fail => ProductionRuntimeServiceLifecycle::ExitedFail,
     };
-    let report = production_runtime_flow_report_from_state_with_airtime(
+    let mut report = production_runtime_flow_report_from_state_with_airtime(
         config,
         session,
         stop_reason,
@@ -8059,6 +8272,7 @@ fn production_runtime_flow_report_from_state_with_airtime_and_health<T>(
         result,
         error,
     );
+    report.last_retune = last_retune;
     production_runtime_report_with_health(config, report, lifecycle)
 }
 
@@ -14264,7 +14478,10 @@ mod tests {
         fs,
         net::{SocketAddr, UdpSocket},
         path::{Path, PathBuf},
-        sync::{atomic::AtomicBool, mpsc, Arc},
+        sync::{
+            atomic::{AtomicBool, AtomicU8, Ordering},
+            mpsc, Arc,
+        },
         time::Duration,
     };
 
@@ -16398,6 +16615,8 @@ mod tests {
             &super::ProductionRuntimePreLoopReports::default(),
             &rx,
             &tx,
+            config.channel,
+            None,
             &mut cadence,
         );
 
@@ -16426,6 +16645,8 @@ mod tests {
             &super::ProductionRuntimePreLoopReports::default(),
             &RuntimeFlowRxTelemetry::default(),
             &RuntimeFlowTxTelemetry::default(),
+            config.channel,
+            None,
             &mut cadence,
         );
 
@@ -16695,6 +16916,197 @@ mod tests {
         );
         assert_eq!(marker["tx_power_control_applied"], false);
         assert_eq!(marker["tx_calibration_profile_applied"], true);
+    }
+
+    /// MockTransport pre-programmed with the preflight state the channel
+    /// sequence requires mid-session: MAC blocks enabled, firmware ready,
+    /// BB ready, and the CCK check reporting the 5 GHz band (so a
+    /// within-band retune short-circuits the band switch).
+    fn retune_capable_transport() -> MockTransport {
+        let transport = MockTransport::default();
+        transport.insert_u32(super::REG_CR, u32::from(super::CR_ENABLE_BITS));
+        transport.insert_u8(
+            super::REG_MCUFWDL,
+            super::RAM_DL_SEL | super::BIT6 | super::BIT1,
+        );
+        transport.insert_u8(
+            super::REG_SYS_FUNC_EN,
+            super::FEN_USBA | super::FEN_BB_GLB_RSTN | super::FEN_BBRSTB,
+        );
+        transport.insert_u8(super::REG_CCK_CHECK_8812, super::BIT7);
+        transport
+    }
+
+    fn rf_plan_with_chnlbw_base(kind: RealtekTableKind) -> RealtekTablePlan {
+        let mut plan = empty_realtek_table_plan(kind);
+        plan.actions.push(radio_core::RealtekTableAction {
+            pair_index: 0,
+            kind: radio_core::RealtekTableActionKind::Write,
+            address: super::RF_CHNLBW_JAGUAR,
+            address_hex: "0x018".to_string(),
+            bitmask: None,
+            bitmask_hex: None,
+            data: Some(0x0000_0024),
+            data_hex: Some("0x00024".to_string()),
+            delay_us: None,
+        });
+        plan
+    }
+
+    #[test]
+    fn retune_channel_validation_rejects_unsupported_channel_and_bandwidth() {
+        let channel = super::production_runtime_validate_retune_channel(149, Bandwidth::Mhz20)
+            .expect("channel 149 at 20 MHz is supported");
+        assert_eq!(channel.number, 149);
+        assert_eq!(channel.band, Band::Ghz5);
+
+        let unsupported = super::production_runtime_validate_retune_channel(151, Bandwidth::Mhz20)
+            .expect_err("channel 151 is not in the supported channel registry");
+        assert_eq!(unsupported.code, "invalid_retune_channel");
+
+        let bad_bandwidth =
+            super::production_runtime_validate_retune_channel(165, Bandwidth::Mhz80)
+                .expect_err("channel 165 does not support 80 MHz");
+        assert_eq!(bad_bandwidth.code, "unsupported_retune_bandwidth");
+    }
+
+    #[test]
+    fn production_runtime_flow_services_external_retune_request() {
+        let health_path = std::env::temp_dir().join(format!(
+            "wfb-radio-runtime-retune-health-{}-{}.json",
+            std::process::id(),
+            runtime_unix_ms()
+        ));
+        let mut config = production_runtime_short_flow_config();
+        config.ready_file = None;
+        config.health_file = Some(health_path.clone());
+        config.duration_ms = 50;
+        let mut inputs = production_runtime_execution_inputs();
+        let init = inputs.rtl8812au_init.as_mut().expect("init inputs");
+        init.radioa_plan = rf_plan_with_chnlbw_base(RealtekTableKind::RfRadioA);
+        init.radiob_plan = rf_plan_with_chnlbw_base(RealtekTableKind::RfRadioB);
+        inputs.tx_power_control = super::ProductionRuntimeTxPowerControlInput::ManualIndex {
+            path: super::Rtl8812auRfPath::Both,
+            index: 0x2a,
+        };
+        let retune_requested = Arc::new(AtomicU8::new(149));
+        let current_channel = Arc::new(AtomicU8::new(0));
+        inputs.external_retune_requested = Some(Arc::clone(&retune_requested));
+        inputs.external_current_channel = Some(Arc::clone(&current_channel));
+        let mut session = runtime_tx_session(retune_capable_transport());
+
+        let report = run_production_runtime_flow_with_session(
+            config,
+            inputs,
+            &mut session,
+            complete_runtime_init_phase,
+        );
+        let health: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&health_path).expect("health artifact"))
+                .expect("health JSON");
+        let _ = std::fs::remove_file(&health_path);
+
+        assert_eq!(
+            report.result,
+            ProductionRuntimeFlowResult::Pass,
+            "{report:#?}"
+        );
+        assert_eq!(
+            retune_requested.load(Ordering::SeqCst),
+            0,
+            "retune request must be swapped to none once serviced"
+        );
+        assert_eq!(
+            current_channel.load(Ordering::SeqCst),
+            149,
+            "live channel atomic follows the hop"
+        );
+        assert_eq!(report.channel.map(|channel| channel.number), Some(149));
+        let last_retune = report.last_retune.as_ref().expect("retune outcome");
+        assert!(last_retune.applied);
+        assert_eq!(last_retune.requested_channel, 149);
+        assert!(last_retune.error.is_none());
+        assert!(
+            last_retune
+                .channel_sequence_writes
+                .is_some_and(|writes| writes > 0),
+            "channel sequence must issue register writes"
+        );
+        assert_eq!(health["channel"]["number"], 149);
+        assert_eq!(health["last_retune"]["applied"], true);
+        assert_eq!(health["last_retune"]["requested_channel"], 149);
+    }
+
+    #[test]
+    fn production_runtime_flow_retune_failure_stays_on_previous_channel() {
+        let mut config = production_runtime_short_flow_config();
+        config.ready_file = None;
+        config.duration_ms = 50;
+        // Default execution inputs carry empty RF table plans and the mock
+        // transport reports an unpowered MAC, so the retune fails inside the
+        // channel sequence after validation passes.
+        let mut inputs = production_runtime_execution_inputs();
+        let retune_requested = Arc::new(AtomicU8::new(149));
+        let current_channel = Arc::new(AtomicU8::new(0));
+        inputs.external_retune_requested = Some(Arc::clone(&retune_requested));
+        inputs.external_current_channel = Some(Arc::clone(&current_channel));
+        let mut session = runtime_tx_session(MockTransport::default());
+
+        let report = run_production_runtime_flow_with_session(
+            config,
+            inputs,
+            &mut session,
+            complete_runtime_init_phase,
+        );
+
+        assert_eq!(
+            report.result,
+            ProductionRuntimeFlowResult::Pass,
+            "a failed retune must never abort the bridge loop: {report:#?}"
+        );
+        assert_eq!(retune_requested.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            current_channel.load(Ordering::SeqCst),
+            36,
+            "live channel stays on the boot channel after a failed retune"
+        );
+        assert_eq!(report.channel.map(|channel| channel.number), Some(36));
+        let last_retune = report.last_retune.as_ref().expect("retune outcome");
+        assert!(!last_retune.applied);
+        assert_eq!(last_retune.requested_channel, 149);
+        assert!(last_retune.error.is_some());
+    }
+
+    #[test]
+    fn production_runtime_flow_retune_to_current_channel_is_a_noop() {
+        let mut config = production_runtime_short_flow_config();
+        config.ready_file = None;
+        config.duration_ms = 50;
+        let mut inputs = production_runtime_execution_inputs();
+        let retune_requested = Arc::new(AtomicU8::new(36));
+        let current_channel = Arc::new(AtomicU8::new(0));
+        inputs.external_retune_requested = Some(Arc::clone(&retune_requested));
+        inputs.external_current_channel = Some(Arc::clone(&current_channel));
+        let mut session = runtime_tx_session(MockTransport::default());
+
+        let report = run_production_runtime_flow_with_session(
+            config,
+            inputs,
+            &mut session,
+            complete_runtime_init_phase,
+        );
+
+        assert_eq!(
+            report.result,
+            ProductionRuntimeFlowResult::Pass,
+            "{report:#?}"
+        );
+        assert_eq!(retune_requested.load(Ordering::SeqCst), 0);
+        assert_eq!(current_channel.load(Ordering::SeqCst), 36);
+        assert!(
+            report.last_retune.is_none(),
+            "requesting the live channel must not touch the RF state"
+        );
     }
 
     fn production_wfb_loop_config() -> ProductionRuntimeWfbLoopConfig {
@@ -18102,8 +18514,12 @@ mod tests {
             RuntimeRadioCounters::default(),
         );
 
-        let report = super::apply_production_runtime_rx_startup_kick(&mut session, &config)
-            .expect("rx startup kick");
+        let report = super::apply_production_runtime_rx_startup_kick(
+            &mut session,
+            config.channel,
+            config.bandwidth,
+        )
+        .expect("rx startup kick");
 
         assert_eq!(
             report.frame_len,
