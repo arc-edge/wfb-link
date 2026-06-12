@@ -24,10 +24,13 @@ poll_attempts = 25
 poll_delay_ms = 100
 
 [radio]
+# duration_ms: production profiles must run until explicitly stopped (0 = run
+# forever). Finite durations are for bench/smoke runs only, supplied as CLI
+# overrides (--duration-ms) by the bench scripts.
 channel = 36
 bandwidth_mhz = 20
 firmware = "/tmp/rtl8812aefw.bin"
-duration_ms = 55000
+duration_ms = 0
 rx_timeout_ms = 20
 tx_burst_limit = 4
 max_datagrams = 0

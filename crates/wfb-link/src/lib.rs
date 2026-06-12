@@ -12,13 +12,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use radio_core::Channel;
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -102,6 +103,46 @@ pub trait LinkHandle: Send {
     fn health(&self) -> Result<LinkHealth>;
     fn request_stop(&self) -> Result<()>;
     fn join(self: Box<Self>) -> Result<LinkReport>;
+
+    /// Recovery ladder rung 1: enqueue an RX kick transmission.
+    ///
+    /// Cheap and safe to call in any lifecycle state; the runtime loop picks
+    /// the request up and re-sends the RX startup kick frame (same path as the
+    /// RX liveness watchdog, subject to the same minimum interval between
+    /// kicks) without disturbing helpers or lifecycle.
+    fn kick_rx(&self) -> Result<()> {
+        Err(LinkError::UnsupportedBackend(
+            "kick_rx is not supported by this link backend",
+        ))
+    }
+
+    /// Channel-agility hop (recovery ladder rung 1.5): request an in-place
+    /// retune of the live radio to `channel` without restarting the runtime
+    /// or its helpers.
+    ///
+    /// The request is asynchronous: the runtime loop services it within one
+    /// RX read timeout, reprograms the channel, re-applies TX power control,
+    /// and re-sends the RX startup kick. Consumers confirm the hop via the
+    /// health snapshot's live `channel`/`last_retune` fields. A failed
+    /// retune leaves the radio on the previous channel (fail-safe). A later
+    /// `restart()` comes back on the hopped channel, not the boot channel.
+    fn set_channel(&self, _channel: u8) -> Result<()> {
+        Err(LinkError::UnsupportedBackend(
+            "set_channel is not supported by this link backend",
+        ))
+    }
+
+    /// Recovery ladder rung 3: stop and restart the radio runtime and
+    /// supervised helpers within the same process.
+    ///
+    /// Reuses the existing teardown path, restarts from the original start
+    /// configuration, and returns Ready on success. Not thread-safe with
+    /// concurrent handle use; the consumer serializes recovery actions.
+    fn restart(&mut self, _ready_timeout: Duration) -> Result<LinkReady> {
+        Err(LinkError::UnsupportedBackend(
+            "restart is not supported by this link backend",
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1301,6 +1342,7 @@ impl LinkBackend for ManagedWfbStreamsBackend {
 
 impl UserspaceRadioHandle {
     fn start(config: UserspaceRadioConfig) -> Result<Self> {
+        let restart_config = config.clone();
         let UserspaceRadioConfig {
             mut runtime_config,
             mut execution_inputs,
@@ -1323,8 +1365,14 @@ impl UserspaceRadioHandle {
         remove_file_if_exists(&health_file)?;
 
         let stop_requested = Arc::new(AtomicBool::new(false));
+        let rx_kick_requested = Arc::new(AtomicBool::new(false));
+        let retune_requested = Arc::new(AtomicU8::new(0));
+        let live_channel = Arc::new(AtomicU8::new(runtime_config.channel.number));
         execution_inputs.process_signal_stop = false;
         execution_inputs.external_stop_requested = Some(Arc::clone(&stop_requested));
+        execution_inputs.external_rx_kick_requested = Some(Arc::clone(&rx_kick_requested));
+        execution_inputs.external_retune_requested = Some(Arc::clone(&retune_requested));
+        execution_inputs.external_current_channel = Some(Arc::clone(&live_channel));
 
         let join_handle =
             thread::spawn(move || run_production_runtime_flow(runtime_config, execution_inputs));
@@ -1333,10 +1381,14 @@ impl UserspaceRadioHandle {
             endpoints,
             startup_degraded_streams,
             stop_requested,
-            join_handle,
+            rx_kick_requested,
+            retune_requested,
+            live_channel,
+            join_handle: Some(join_handle),
             ready_file,
             health_file,
             ready_poll_interval,
+            restart_config,
         })
     }
 }
@@ -1654,10 +1706,58 @@ pub struct UserspaceRadioHandle {
     endpoints: LinkEndpoints,
     startup_degraded_streams: Vec<LinkStreamDegradation>,
     stop_requested: Arc<AtomicBool>,
-    join_handle: JoinHandle<ProductionRuntimeFlowReport>,
+    rx_kick_requested: Arc<AtomicBool>,
+    retune_requested: Arc<AtomicU8>,
+    live_channel: Arc<AtomicU8>,
+    join_handle: Option<JoinHandle<ProductionRuntimeFlowReport>>,
     ready_file: PathBuf,
     health_file: PathBuf,
     ready_poll_interval: Duration,
+    restart_config: UserspaceRadioConfig,
+}
+
+impl UserspaceRadioHandle {
+    /// Signal the runtime to stop and join its thread, returning the final
+    /// runtime report (or `None` when the runtime was already joined).
+    fn stop_and_join_runtime(&mut self) -> Result<Option<ProductionRuntimeFlowReport>> {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        match self.join_handle.take() {
+            Some(handle) => handle.join().map(Some).map_err(|_| LinkError::JoinFailed),
+            None => Ok(None),
+        }
+    }
+
+    /// The channel a restart must come back on when the runtime's live
+    /// channel (published by the loop, follows successful in-place retunes)
+    /// diverged from the restart configuration's boot channel. `None` when
+    /// no retune has been applied: the restart config is already correct.
+    fn restart_channel_override(&self) -> Option<Channel> {
+        let live = self.live_channel.load(Ordering::SeqCst);
+        if live == self.restart_config.runtime_config.channel.number {
+            return None;
+        }
+        Channel::from_number(live).ok()
+    }
+
+    fn validate_retune_channel(&self, channel: u8) -> Result<Channel> {
+        let bandwidth = self.restart_config.runtime_config.bandwidth;
+        let channel =
+            Channel::from_number(channel).map_err(|error| LinkError::InvalidBackendConfig {
+                code: "invalid_retune_channel",
+                message: error.to_string(),
+            })?;
+        if !channel.supports_bandwidth(bandwidth) {
+            return Err(LinkError::InvalidBackendConfig {
+                code: "unsupported_retune_bandwidth",
+                message: format!(
+                    "channel {} does not support {} MHz bandwidth",
+                    channel.number,
+                    bandwidth.mhz()
+                ),
+            });
+        }
+        Ok(channel)
+    }
 }
 
 impl LinkHandle for UserspaceRadioHandle {
@@ -1689,7 +1789,11 @@ impl LinkHandle for UserspaceRadioHandle {
                     Err(error) => return Err(error),
                 }
             }
-            if self.join_handle.is_finished() {
+            if self
+                .join_handle
+                .as_ref()
+                .map_or(true, JoinHandle::is_finished)
+            {
                 return Err(LinkError::BackendExitedBeforeReady);
             }
             if started.elapsed() >= timeout {
@@ -1755,7 +1859,11 @@ impl LinkHandle for UserspaceRadioHandle {
         );
         let degraded_streams = degraded_stream_names(&streams);
         Ok(LinkHealth {
-            lifecycle: if self.join_handle.is_finished() {
+            lifecycle: if self
+                .join_handle
+                .as_ref()
+                .map_or(true, JoinHandle::is_finished)
+            {
                 LinkLifecycle::Failed
             } else {
                 LinkLifecycle::Starting
@@ -1775,6 +1883,31 @@ impl LinkHandle for UserspaceRadioHandle {
         Ok(())
     }
 
+    fn kick_rx(&self) -> Result<()> {
+        self.rx_kick_requested.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn set_channel(&self, channel: u8) -> Result<()> {
+        let channel = self.validate_retune_channel(channel)?;
+        self.retune_requested
+            .store(channel.number, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn restart(&mut self, ready_timeout: Duration) -> Result<LinkReady> {
+        let mut config = self.restart_config.clone();
+        if let Some(channel) = self.restart_channel_override() {
+            // Keep the restart in lockstep with the live channel: snapping
+            // back to the boot channel after an in-place retune would
+            // split-brain the link mid-flight.
+            config.runtime_config.channel = channel;
+        }
+        let _ = self.stop_and_join_runtime()?;
+        *self = Self::start(config)?;
+        self.wait_ready(ready_timeout)
+    }
+
     fn join(self: Box<Self>) -> Result<LinkReport> {
         let UserspaceRadioHandle {
             endpoints,
@@ -1782,7 +1915,10 @@ impl LinkHandle for UserspaceRadioHandle {
             join_handle,
             ..
         } = *self;
-        let report = join_handle.join().map_err(|_| LinkError::JoinFailed)?;
+        let report = join_handle
+            .ok_or(LinkError::JoinFailed)?
+            .join()
+            .map_err(|_| LinkError::JoinFailed)?;
         let lifecycle = match report.result {
             ProductionRuntimeFlowResult::Pass => LinkLifecycle::Stopped,
             ProductionRuntimeFlowResult::Fail => LinkLifecycle::Failed,
@@ -2054,15 +2190,18 @@ pub struct ManagedWfbStreamsHandle {
     radio_endpoints: LinkEndpoints,
     radio_handle: UserspaceRadioHandle,
     children: Mutex<Vec<ManagedChild>>,
+    pending_children: Mutex<Vec<PendingManagedChild>>,
     artifact_dir: PathBuf,
     stream_reports: Vec<ManagedWfbStreamReport>,
     tunnel_report: Option<ManagedWfbTunnelRuntimeReport>,
     startup_degradations: Vec<LinkStreamDegradation>,
     startup_settle: Duration,
+    restart_config: ManagedWfbStreamsConfig,
 }
 
 impl ManagedWfbStreamsHandle {
     fn start(mut config: ManagedWfbStreamsConfig) -> Result<Self> {
+        let restart_config = config.clone();
         config.refresh_endpoints();
         require_existing_path(&config.wfb_key, "WFB key")?;
         require_existing_path(&config.wfb_tx_bin, "wfb_tx binary")?;
@@ -2088,9 +2227,18 @@ impl ManagedWfbStreamsHandle {
 
         let mut radio = config.radio.clone();
         apply_managed_wfb_streams_to_radio(&mut radio, &radio_endpoints, &mappings);
+        radio
+            .runtime_config
+            .ready_file
+            .get_or_insert_with(|| config.artifact_dir.join("managed-radio-ready.json"));
+        radio
+            .runtime_config
+            .health_file
+            .get_or_insert_with(|| config.artifact_dir.join("managed-radio-health.json"));
         let radio_handle = UserspaceRadioHandle::start(radio)?;
 
         let mut children = Vec::new();
+        let mut pending_children = Vec::new();
         let mut startup_degradations = Vec::new();
         for (stream, mapping) in config
             .streams
@@ -2098,12 +2246,11 @@ impl ManagedWfbStreamsHandle {
             .zip(mappings.iter().take(managed_stream_count))
         {
             match stream.direction {
-                LinkDirection::Tx => children.push(spawn_logged_stream(
+                LinkDirection::Tx => pending_children.push(pending_logged_stream(
                     stream,
                     format!("wfb-tx-{}", stream.name),
                     managed_wfb_tx_command(&config, stream, mapping),
-                    &config.artifact_dir,
-                )?),
+                )),
                 LinkDirection::Rx => children.push(spawn_logged_stream(
                     stream,
                     format!("wfb-rx-{}", stream.name),
@@ -2175,12 +2322,36 @@ impl ManagedWfbStreamsHandle {
             radio_endpoints,
             radio_handle,
             children: Mutex::new(children),
+            pending_children: Mutex::new(pending_children),
             artifact_dir: config.artifact_dir,
             stream_reports,
             tunnel_report,
             startup_degradations,
             startup_settle: config.startup_settle,
+            restart_config,
         })
+    }
+
+    fn spawn_pending_children(&self) -> Result<()> {
+        let pending = {
+            let mut pending = self
+                .pending_children
+                .lock()
+                .map_err(|_| LinkError::ChildLockPoisoned)?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            pending.drain(..).collect::<Vec<_>>()
+        };
+
+        let mut children = self
+            .children
+            .lock()
+            .map_err(|_| LinkError::ChildLockPoisoned)?;
+        for pending_child in pending {
+            children.push(pending_child.spawn(&self.artifact_dir)?);
+        }
+        Ok(())
     }
 
     fn child_reports(&self) -> Result<Vec<ChildProcessReport>> {
@@ -2303,6 +2474,10 @@ impl LinkHandle for ManagedWfbStreamsHandle {
             }
             match self.radio_handle.wait_ready(remaining) {
                 Ok(ready) => {
+                    if let Err(error) = self.spawn_pending_children() {
+                        self.shutdown_after_startup_error();
+                        return Err(error);
+                    }
                     if !self.startup_settle.is_zero() {
                         thread::sleep(self.startup_settle);
                     }
@@ -2389,6 +2564,33 @@ impl LinkHandle for ManagedWfbStreamsHandle {
         self.radio_handle.request_stop()?;
         let _ = self.terminate_children()?;
         Ok(())
+    }
+
+    fn kick_rx(&self) -> Result<()> {
+        self.radio_handle.kick_rx()
+    }
+
+    fn set_channel(&self, channel: u8) -> Result<()> {
+        // The managed helpers (wfb_tx/wfb_rx/tunnel) are UDP-side and
+        // channel-agnostic: only the radio runtime retunes.
+        self.radio_handle.set_channel(channel)
+    }
+
+    fn restart(&mut self, ready_timeout: Duration) -> Result<LinkReady> {
+        // Reuse the existing teardown path: terminate helpers, stop the radio
+        // runtime, and join its thread before starting fresh (the USB device
+        // is exclusive, so the old runtime must be fully stopped first).
+        let mut config = self.restart_config.clone();
+        if let Some(channel) = self.radio_handle.restart_channel_override() {
+            // Keep the restart in lockstep with the live channel after an
+            // in-place retune (see UserspaceRadioHandle::restart).
+            config.radio.runtime_config.channel = channel;
+        }
+        self.radio_handle.request_stop()?;
+        let _ = self.terminate_children();
+        let _ = self.radio_handle.stop_and_join_runtime();
+        *self = Self::start(config)?;
+        self.wait_ready(ready_timeout)
     }
 
     fn join(self: Box<Self>) -> Result<LinkReport> {
@@ -2620,6 +2822,26 @@ struct ManagedChild {
     terminated_by_owner: bool,
 }
 
+#[derive(Debug)]
+struct PendingManagedChild {
+    name: String,
+    stream_name: Option<String>,
+    criticality: StreamCriticality,
+    command: Command,
+}
+
+impl PendingManagedChild {
+    fn spawn(self, artifact_dir: &Path) -> Result<ManagedChild> {
+        spawn_logged_with_attribution(
+            self.stream_name,
+            self.criticality,
+            self.name,
+            self.command,
+            artifact_dir,
+        )
+    }
+}
+
 impl ManagedChild {
     fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
         if let Some(status) = self.status {
@@ -2739,6 +2961,28 @@ fn spawn_logged_stream(
         command,
         artifact_dir,
     )
+}
+
+fn pending_logged_stream(
+    stream: &ManagedWfbStreamConfig,
+    label: impl Into<String>,
+    command: Command,
+) -> PendingManagedChild {
+    pending_logged_with_attribution(Some(stream.name.clone()), stream.criticality, label, command)
+}
+
+fn pending_logged_with_attribution(
+    stream_name: Option<String>,
+    criticality: StreamCriticality,
+    label: impl Into<String>,
+    command: Command,
+) -> PendingManagedChild {
+    PendingManagedChild {
+        name: label.into(),
+        stream_name,
+        criticality,
+        command,
+    }
 }
 
 fn spawn_logged_with_attribution(
@@ -3347,6 +3591,7 @@ mod tests {
             tx_binds: vec!["127.0.0.1:5601".parse().expect("tx bind")],
             duration_ms: 0,
             rx_timeout_ms: 20,
+            rx_silence_rekick_ms: 5_000,
             tx_burst_limit: 8,
             tx_min_interval_us: 400,
             max_datagrams: 0,
@@ -3771,6 +4016,207 @@ mod tests {
 
         assert!(!config.execution_inputs.process_signal_stop);
         assert!(config.execution_inputs.external_stop_requested.is_none());
+    }
+
+    struct MinimalLinkHandle {
+        endpoints: LinkEndpoints,
+    }
+
+    impl LinkHandle for MinimalLinkHandle {
+        fn endpoints(&self) -> &LinkEndpoints {
+            &self.endpoints
+        }
+
+        fn wait_ready(&self, timeout: Duration) -> Result<LinkReady> {
+            Err(LinkError::ReadyTimeout(timeout))
+        }
+
+        fn health(&self) -> Result<LinkHealth> {
+            Err(LinkError::UnsupportedBackend("no health"))
+        }
+
+        fn request_stop(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn join(self: Box<Self>) -> Result<LinkReport> {
+            Err(LinkError::JoinFailed)
+        }
+    }
+
+    #[test]
+    fn link_handle_recovery_api_defaults_to_unsupported() {
+        let mut handle = MinimalLinkHandle {
+            endpoints: LinkEndpoints::empty(),
+        };
+
+        assert!(matches!(
+            handle.kick_rx(),
+            Err(LinkError::UnsupportedBackend(_))
+        ));
+        assert!(matches!(
+            handle.set_channel(149),
+            Err(LinkError::UnsupportedBackend(_))
+        ));
+        assert!(matches!(
+            handle.restart(Duration::from_millis(1)),
+            Err(LinkError::UnsupportedBackend(_))
+        ));
+    }
+
+    #[test]
+    fn userspace_radio_kick_rx_sets_runtime_kick_flag() {
+        let config =
+            UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
+
+        let handle = UserspaceRadioHandle::start(config).expect("start userspace radio handle");
+        assert!(!handle.rx_kick_requested.load(Ordering::SeqCst));
+
+        handle.kick_rx().expect("kick_rx succeeds in any lifecycle");
+        assert!(handle.rx_kick_requested.load(Ordering::SeqCst));
+
+        // kick_rx must not disturb lifecycle: the handle is still joinable.
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join after kick");
+    }
+
+    #[test]
+    fn userspace_radio_start_wires_kick_flag_into_execution_inputs() {
+        let config =
+            UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
+
+        let handle = UserspaceRadioHandle::start(config).expect("start userspace radio handle");
+        // The restart configuration snapshot must not alias the live flags:
+        // a restarted runtime gets fresh stop/kick flags.
+        assert!(handle
+            .restart_config
+            .execution_inputs
+            .external_rx_kick_requested
+            .is_none());
+        assert!(handle.join_handle.is_some());
+
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join");
+    }
+
+    #[test]
+    fn userspace_radio_restart_replaces_runtime_thread() {
+        let config =
+            UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
+
+        let mut handle = UserspaceRadioHandle::start(config).expect("start userspace radio");
+        let old_stop_flag = Arc::clone(&handle.stop_requested);
+        let old_kick_flag = Arc::clone(&handle.rx_kick_requested);
+
+        // Without hardware the runtime exits quickly, so restart() reaches
+        // wait_ready and reports the backend exiting; the teardown + fresh
+        // start path must still have run.
+        let result = handle.restart(Duration::from_millis(200));
+        assert!(result.is_err(), "restart cannot reach Ready without radio");
+
+        // The old runtime was told to stop and joined; the handle now owns a
+        // fresh runtime thread with fresh stop/kick flags.
+        assert!(old_stop_flag.load(Ordering::SeqCst));
+        assert!(!Arc::ptr_eq(&old_stop_flag, &handle.stop_requested));
+        assert!(!Arc::ptr_eq(&old_kick_flag, &handle.rx_kick_requested));
+        assert!(handle.join_handle.is_some());
+
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join after restart attempt");
+    }
+
+    #[test]
+    fn userspace_radio_set_channel_sets_retune_request_after_validation() {
+        let config =
+            UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
+
+        let handle = UserspaceRadioHandle::start(config).expect("start userspace radio handle");
+        assert_eq!(handle.retune_requested.load(Ordering::SeqCst), 0);
+        assert_eq!(handle.live_channel.load(Ordering::SeqCst), 161);
+
+        handle.set_channel(149).expect("valid retune request");
+        assert_eq!(handle.retune_requested.load(Ordering::SeqCst), 149);
+
+        // set_channel must not disturb lifecycle: the handle is still joinable.
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join after set_channel");
+    }
+
+    #[test]
+    fn userspace_radio_set_channel_rejects_invalid_channel_and_bandwidth() {
+        let config =
+            UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
+        let handle = UserspaceRadioHandle::start(config).expect("start userspace radio handle");
+
+        let error = handle
+            .set_channel(151)
+            .expect_err("channel 151 is not in the supported channel registry");
+        assert!(matches!(
+            error,
+            LinkError::InvalidBackendConfig {
+                code: "invalid_retune_channel",
+                ..
+            }
+        ));
+        assert_eq!(
+            handle.retune_requested.load(Ordering::SeqCst),
+            0,
+            "rejected requests must never reach the runtime"
+        );
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join");
+
+        let mut runtime_config = fixture_runtime_config();
+        runtime_config.channel = Channel::from_number(36).expect("channel 36");
+        runtime_config.bandwidth = Bandwidth::Mhz80;
+        let config = UserspaceRadioConfig::from_runtime_parts(runtime_config, Default::default());
+        let handle = UserspaceRadioHandle::start(config).expect("start userspace radio handle");
+
+        let error = handle
+            .set_channel(165)
+            .expect_err("channel 165 does not support 80 MHz");
+        assert!(matches!(
+            error,
+            LinkError::InvalidBackendConfig {
+                code: "unsupported_retune_bandwidth",
+                ..
+            }
+        ));
+        assert_eq!(handle.retune_requested.load(Ordering::SeqCst), 0);
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join");
+    }
+
+    #[test]
+    fn userspace_radio_restart_after_retune_keeps_hopped_channel() {
+        let config =
+            UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
+
+        let mut handle = UserspaceRadioHandle::start(config).expect("start userspace radio");
+        assert!(
+            handle.restart_channel_override().is_none(),
+            "no override while the live channel matches the boot channel"
+        );
+
+        // Simulate the runtime loop publishing a successful in-place retune.
+        handle.live_channel.store(149, Ordering::SeqCst);
+        assert_eq!(
+            handle
+                .restart_channel_override()
+                .map(|channel| channel.number),
+            Some(149)
+        );
+
+        // Without hardware restart() cannot reach Ready, but the handle is
+        // replaced and must carry the hopped channel, not the boot channel.
+        let result = handle.restart(Duration::from_millis(200));
+        assert!(result.is_err(), "restart cannot reach Ready without radio");
+        assert_eq!(handle.restart_config.runtime_config.channel.number, 149);
+        assert_eq!(handle.live_channel.load(Ordering::SeqCst), 149);
+        assert!(handle.restart_channel_override().is_none());
+
+        handle.request_stop().expect("request stop");
+        Box::new(handle).join().expect("join after restart attempt");
     }
 
     #[test]
@@ -4249,6 +4695,35 @@ mod tests {
     }
 
     #[test]
+    fn pending_stream_child_spawns_lazily_with_attribution() {
+        let artifact_dir = unique_runtime_artifact_path("test-pending-managed-child-artifacts");
+        fs::create_dir_all(&artifact_dir).expect("artifact dir");
+        let stream =
+            ManagedWfbStreamConfig::tx("control-up", 6, "127.0.0.1:5606".parse().unwrap())
+                .with_criticality(StreamCriticality::BestEffort);
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("exit 0");
+
+        let pending = pending_logged_stream(&stream, "wfb-tx-control-up", command);
+        let stdout_log = artifact_dir.join("wfb-tx-control-up.stdout.log");
+        assert!(!stdout_log.exists());
+
+        let mut child = pending.spawn(&artifact_dir).expect("spawn pending child");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().expect("poll child").is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let report = child.report().expect("child report");
+
+        assert_eq!(report.name, "wfb-tx-control-up");
+        assert_eq!(report.stream_name.as_deref(), Some("control-up"));
+        assert_eq!(report.criticality, StreamCriticality::BestEffort);
+        assert_eq!(report.status.as_deref(), Some("exit:0"));
+        assert!(stdout_log.exists());
+        fs::remove_dir_all(artifact_dir).ok();
+    }
+
+    #[test]
     fn managed_wfb_stream_commands_bridge_raw_app_and_radio_datagrams() {
         let radio =
             UserspaceRadioConfig::from_runtime_parts(fixture_runtime_config(), Default::default());
@@ -4400,10 +4875,17 @@ mod tests {
             endpoints: endpoints.clone(),
             startup_degraded_streams: Vec::new(),
             stop_requested: Arc::clone(&stop_requested),
-            join_handle,
+            rx_kick_requested: Arc::new(AtomicBool::new(false)),
+            retune_requested: Arc::new(AtomicU8::new(0)),
+            live_channel: Arc::new(AtomicU8::new(161)),
+            join_handle: Some(join_handle),
             ready_file: unique_runtime_artifact_path("test-ready"),
             health_file: unique_runtime_artifact_path("test-health"),
             ready_poll_interval: Duration::from_millis(1),
+            restart_config: UserspaceRadioConfig::from_runtime_parts(
+                fixture_runtime_config(),
+                Default::default(),
+            ),
         };
 
         assert!(!stop_requested.load(Ordering::SeqCst));

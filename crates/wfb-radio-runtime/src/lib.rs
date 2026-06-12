@@ -11,7 +11,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -31,8 +31,8 @@ use radio_core::{
 };
 use serde::{Deserialize, Serialize};
 use wfb_bridge::{
-    build_rx_forward_datagram, parse_tx_datagram, RadiotapError, RxCounters, RxForwardConfig,
-    TxCounters, TxDatagramError, WfbChannelId,
+    build_rx_forward_datagram, build_wfb_action_frame, parse_tx_datagram, RadiotapError,
+    RxCounters, RxForwardConfig, TxCounters, TxDatagramError, WfbChannelId,
 };
 
 #[cfg(target_os = "macos")]
@@ -58,6 +58,13 @@ pub const PRODUCTION_TX_SOCKET_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
 pub const PRODUCTION_TX_RECEIVE_TIMEOUT: Duration = Duration::from_millis(100);
 pub const RUNTIME_RX_SIGNAL_STALE_AFTER_MS: u64 = 3_000;
 pub const PRODUCTION_RUNTIME_HEALTH_SNAPSHOT_INTERVAL_MS: u64 = 1_000;
+pub const PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS: u64 = 5_000;
+pub const PRODUCTION_RX_REKICK_MIN_INTERVAL_MS: u64 = 5_000;
+const PRODUCTION_RX_SILENCE_REKICK_ENV: &str = "ARC_WFB_RX_SILENCE_REKICK_MS";
+pub const PRODUCTION_TX_PRIORITY_QUEUE_CAPACITY: usize = 1024;
+pub const PRODUCTION_TX_NORMAL_QUEUE_CAPACITY: usize = 256;
+const PRODUCTION_TX_PRIORITY_RADIO_PORTS_ENV: &str = "ARC_WFB_TX_PRIORITY_RADIO_PORTS";
+const DEFAULT_PRODUCTION_TX_PRIORITY_RADIO_PORTS: &[u8] = &[2];
 const WFB_OBSERVED_HEADER_LEN: usize = 24;
 const WFB_OBSERVED_MAC_PREFIX: [u8; 2] = [0x57, 0x42];
 const WFB_OBSERVED_SRC_MAC_PREFIX_OFFSET: usize = 10;
@@ -632,6 +639,8 @@ pub struct RuntimeFlowRxTelemetry {
     pub extension_frames: u64,
     pub wfb_channel_observations: Vec<RuntimeWfbChannelObservation>,
     pub last_rx_unix_ms: Option<u64>,
+    pub rx_rekick_count: u64,
+    pub last_rekick_unix_ms: Option<u64>,
 }
 
 impl RuntimeFlowRxTelemetry {
@@ -1123,6 +1132,8 @@ pub struct RuntimeFlowTxTelemetry {
     pub ingress_bytes_received: u64,
     pub ingress_queue_send_failed: u64,
     pub ingress_pending_datagrams: u64,
+    pub last_ingress_rx_unix_ms: Option<u64>,
+    pub last_priority_ingress_rx_unix_ms: Option<u64>,
     pub datagrams_received: u64,
     pub submitted_frames: u64,
     pub failed_submissions: u64,
@@ -1131,6 +1142,8 @@ pub struct RuntimeFlowTxTelemetry {
     pub wfb_channel_observations: Vec<RuntimeWfbChannelObservation>,
     pub tx_binds: Vec<RuntimeTxBindTelemetry>,
     pub last_submit_unix_ms: Option<u64>,
+    pub last_ingress_to_submit_ms: Option<u64>,
+    pub last_submit_duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1646,6 +1659,8 @@ pub struct ProductionRuntimeTxIngressTelemetry {
     pub datagrams_received: u64,
     pub bytes_received: u64,
     pub queue_send_failed: u64,
+    pub last_datagram_rx_unix_ms: Option<u64>,
+    pub last_priority_datagram_rx_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -1653,6 +1668,8 @@ struct ProductionRuntimeTxIngressSharedCounters {
     datagrams_received: AtomicU64,
     bytes_received: AtomicU64,
     queue_send_failed: AtomicU64,
+    last_datagram_rx_ms: AtomicU64,
+    last_priority_datagram_rx_ms: AtomicU64,
 }
 
 impl ProductionRuntimeTxIngressSharedCounters {
@@ -1661,6 +1678,12 @@ impl ProductionRuntimeTxIngressSharedCounters {
             datagrams_received: self.datagrams_received.load(Ordering::Relaxed),
             bytes_received: self.bytes_received.load(Ordering::Relaxed),
             queue_send_failed: self.queue_send_failed.load(Ordering::Relaxed),
+            last_datagram_rx_unix_ms: nonzero_unix_ms(
+                self.last_datagram_rx_ms.load(Ordering::Relaxed),
+            ),
+            last_priority_datagram_rx_unix_ms: nonzero_unix_ms(
+                self.last_priority_datagram_rx_ms.load(Ordering::Relaxed),
+            ),
         }
     }
 }
@@ -1670,10 +1693,12 @@ pub struct ProductionRuntimeQueuedDatagram {
     pub report_index: usize,
     pub peer: SocketAddr,
     pub data: Vec<u8>,
+    pub received_unix_ms: u64,
 }
 
 #[derive(Debug)]
 pub struct ProductionRuntimeTxIngressReceiver {
+    pub priority_receiver: mpsc::Receiver<ProductionRuntimeQueuedDatagram>,
     pub receiver: mpsc::Receiver<ProductionRuntimeQueuedDatagram>,
     stop: Arc<AtomicBool>,
     counters: Arc<ProductionRuntimeTxIngressSharedCounters>,
@@ -1692,6 +1717,21 @@ impl Drop for ProductionRuntimeTxIngressReceiver {
 impl ProductionRuntimeTxIngressReceiver {
     pub fn telemetry(&self) -> ProductionRuntimeTxIngressTelemetry {
         self.counters.snapshot()
+    }
+
+    pub fn try_recv_prioritized(
+        &self,
+    ) -> Result<ProductionRuntimeQueuedDatagram, mpsc::TryRecvError> {
+        match self.priority_receiver.try_recv() {
+            Ok(queued) => Ok(queued),
+            Err(mpsc::TryRecvError::Empty) => self.receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected) => match self.receiver.try_recv() {
+                Ok(queued) => Ok(queued),
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(mpsc::TryRecvError::Disconnected)
+                }
+            },
+        }
     }
 }
 
@@ -1736,10 +1776,13 @@ pub fn spawn_production_tx_ingress_receivers(
     sockets: Vec<ProductionRuntimeTxIngressSocket>,
     receive_timeout: Duration,
 ) -> Result<ProductionRuntimeTxIngressReceiver, RuntimeRadioError> {
-    let (sender, receiver) = mpsc::channel();
+    let (priority_sender, priority_receiver) =
+        mpsc::sync_channel(PRODUCTION_TX_PRIORITY_QUEUE_CAPACITY);
+    let (sender, receiver) = mpsc::sync_channel(PRODUCTION_TX_NORMAL_QUEUE_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(ProductionRuntimeTxIngressSharedCounters::default());
     let mut handles = Vec::with_capacity(sockets.len());
+    let priority_radio_ports = Arc::new(production_tx_priority_radio_ports());
 
     for tx_socket in sockets {
         let bind_addr = tx_socket.bind_addr;
@@ -1752,26 +1795,53 @@ pub fn spawn_production_tx_ingress_receivers(
                     format!("failed to configure {bind_addr} receive timeout: {error}"),
                 )
             })?;
+        let priority_sender = priority_sender.clone();
         let sender = sender.clone();
         let stop = Arc::clone(&stop);
         let counters = Arc::clone(&counters);
+        let priority_radio_ports = Arc::clone(&priority_radio_ports);
         let handle = thread::spawn(move || {
             let mut buf = vec![0u8; u16::MAX as usize];
             while !stop.load(Ordering::Relaxed) {
                 match tx_socket.socket.recv_from(&mut buf) {
                     Ok((len, peer)) => {
+                        let received_unix_ms = runtime_unix_ms();
                         counters.datagrams_received.fetch_add(1, Ordering::Relaxed);
                         counters
                             .bytes_received
                             .fetch_add(len as u64, Ordering::Relaxed);
+                        counters
+                            .last_datagram_rx_ms
+                            .store(received_unix_ms, Ordering::Relaxed);
                         let queued = ProductionRuntimeQueuedDatagram {
                             report_index: tx_socket.report_index,
                             peer,
                             data: buf[..len].to_vec(),
+                            received_unix_ms,
                         };
-                        if sender.send(queued).is_err() {
-                            counters.queue_send_failed.fetch_add(1, Ordering::Relaxed);
-                            break;
+                        let is_priority = production_tx_datagram_matches_priority_ports(
+                            &queued.data,
+                            priority_radio_ports.as_slice(),
+                        );
+                        if is_priority {
+                            counters
+                                .last_priority_datagram_rx_ms
+                                .store(received_unix_ms, Ordering::Relaxed);
+                        }
+                        let send_result = if is_priority {
+                            priority_sender.try_send(queued)
+                        } else {
+                            sender.try_send(queued)
+                        };
+                        match send_result {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                counters.queue_send_failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                counters.queue_send_failed.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
                         }
                     }
                     Err(error)
@@ -1788,14 +1858,52 @@ pub fn spawn_production_tx_ingress_receivers(
         });
         handles.push(handle);
     }
+    drop(priority_sender);
     drop(sender);
 
     Ok(ProductionRuntimeTxIngressReceiver {
+        priority_receiver,
         receiver,
         stop,
         counters,
         handles,
     })
+}
+
+fn production_tx_priority_radio_ports() -> Vec<u8> {
+    let Ok(value) = std::env::var(PRODUCTION_TX_PRIORITY_RADIO_PORTS_ENV) else {
+        return DEFAULT_PRODUCTION_TX_PRIORITY_RADIO_PORTS.to_vec();
+    };
+    value
+        .split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            let parsed = part
+                .strip_prefix("0x")
+                .or_else(|| part.strip_prefix("0X"))
+                .map(|hex| u8::from_str_radix(hex, 16))
+                .unwrap_or_else(|| part.parse());
+            parsed.ok()
+        })
+        .collect()
+}
+
+fn production_tx_datagram_matches_priority_ports(datagram: &[u8], priority_ports: &[u8]) -> bool {
+    if priority_ports.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = parse_tx_datagram(datagram) else {
+        return false;
+    };
+    runtime_wfb_channel_observation(parsed.ieee80211_frame)
+        .is_some_and(|observation| priority_ports.contains(&observation.destination_radio_port))
+}
+
+fn nonzero_unix_ms(value: u64) -> Option<u64> {
+    (value != 0).then_some(value)
 }
 
 #[cfg(unix)]
@@ -1991,10 +2099,57 @@ where
             while (unlimited_datagrams || tx_datagrams_processed < config.max_datagrams)
                 && tx_burst_count < config.tx_burst_limit
             {
+                let mut tx_now = std::time::Instant::now();
+                if let Some(deadline) = deadline {
+                    if tx_now >= deadline {
+                        return Ok(ProductionRuntimeBridgeLoopOutcome {
+                            stop_reason: ProductionRuntimeBridgeLoopStopReason::DurationElapsed,
+                            tx_datagrams_processed,
+                            iterations,
+                            tx_polls,
+                            rx_polls,
+                            airtime_tx_allowed_iterations,
+                            airtime_tx_gated_iterations,
+                        });
+                    }
+                }
+                if !config
+                    .airtime_schedule
+                    .tx_allowed_at_elapsed(tx_now.saturating_duration_since(started))
+                {
+                    break;
+                }
                 if let Some(last_tx_processed_at) = last_tx_processed_at {
-                    let elapsed_since_tx = now.saturating_duration_since(last_tx_processed_at);
+                    let elapsed_since_tx = tx_now.saturating_duration_since(last_tx_processed_at);
                     if elapsed_since_tx < config.tx_min_interval {
-                        break;
+                        let wait = config.tx_min_interval - elapsed_since_tx;
+                        if let Some(deadline) = deadline {
+                            if deadline.saturating_duration_since(tx_now) <= wait {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(wait);
+                        tx_now = std::time::Instant::now();
+                        if let Some(deadline) = deadline {
+                            if tx_now >= deadline {
+                                return Ok(ProductionRuntimeBridgeLoopOutcome {
+                                    stop_reason:
+                                        ProductionRuntimeBridgeLoopStopReason::DurationElapsed,
+                                    tx_datagrams_processed,
+                                    iterations,
+                                    tx_polls,
+                                    rx_polls,
+                                    airtime_tx_allowed_iterations,
+                                    airtime_tx_gated_iterations,
+                                });
+                            }
+                        }
+                        if !config
+                            .airtime_schedule
+                            .tx_allowed_at_elapsed(tx_now.saturating_duration_since(started))
+                        {
+                            break;
+                        }
                     }
                 }
                 tx_polls = tx_polls.saturating_add(1);
@@ -2122,6 +2277,10 @@ pub struct ProductionRuntimeBridgeTxConfig {
 pub struct ProductionRuntimeBridgeTxDatagramMetadata {
     pub peer: SocketAddr,
     pub datagram_len: usize,
+    pub ingress_rx_unix_ms: u64,
+    pub submit_unix_ms: u64,
+    pub ingress_to_submit_ms: u64,
+    pub submit_duration_ms: u64,
     pub fwmark: u32,
     pub radiotap_len: usize,
     pub frame_len: usize,
@@ -2260,8 +2419,29 @@ where
         config.channel_bandwidth,
         parsed.tx_options,
     );
-    let frame_bytes = parsed.ieee80211_frame.len() as u64;
-    let packet = match build_tx_packet(parsed.ieee80211_frame, config.channel, tx_options) {
+    let action_frame: Vec<u8>;
+    let tx_frame = if production_action_carrier_enabled() {
+        action_frame = match build_wfb_action_frame(parsed.ieee80211_frame) {
+            Ok(frame) => frame,
+            Err(_) => {
+                bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
+                bridge_counters.dropped = bridge_counters.dropped.saturating_add(1);
+                bridge_counters.malformed = bridge_counters.malformed.saturating_add(1);
+                return Ok(ProductionRuntimeBridgeTxOutcome {
+                    metadata: None,
+                    datagram_bytes,
+                    frame_bytes: parsed.ieee80211_frame.len() as u64,
+                    bridge_counters: bridge_counters.clone(),
+                    submit_counters: submit_counters.clone(),
+                });
+            }
+        };
+        action_frame.as_slice()
+    } else {
+        parsed.ieee80211_frame
+    };
+    let frame_bytes = tx_frame.len() as u64;
+    let packet = match build_tx_packet(tx_frame, config.channel, tx_options) {
         Ok(packet) => packet,
         Err(_) => {
             bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
@@ -2276,26 +2456,29 @@ where
             });
         }
     };
+    let submit_started_unix_ms = runtime_unix_ms();
+    let submit_result =
+        session.submit_80211_frame(tx_frame, config.channel, tx_options, submit_counters);
+    let submit_finished_unix_ms = runtime_unix_ms();
     let metadata = ProductionRuntimeBridgeTxDatagramMetadata {
         peer: queued.peer,
         datagram_len: datagram.len(),
+        ingress_rx_unix_ms: queued.received_unix_ms,
+        submit_unix_ms: submit_finished_unix_ms,
+        ingress_to_submit_ms: submit_started_unix_ms.saturating_sub(queued.received_unix_ms),
+        submit_duration_ms: submit_finished_unix_ms.saturating_sub(submit_started_unix_ms),
         fwmark: parsed.fwmark,
         radiotap_len: parsed.radiotap_len,
-        frame_len: parsed.ieee80211_frame.len(),
+        frame_len: tx_frame.len(),
         packet_len: packet.len(),
         tx_descriptor_preview_hex: encode_runtime_hex(&packet[..TX_DESC_SIZE.min(packet.len())]),
-        wfb_channel_observation: runtime_wfb_channel_observation(parsed.ieee80211_frame),
+        wfb_channel_observation: runtime_wfb_channel_observation(tx_frame),
         tx_profile: config.overrides.tx_profile,
         tx_options,
     };
 
     bridge_counters.incoming = bridge_counters.incoming.saturating_add(1);
-    match session.submit_80211_frame(
-        parsed.ieee80211_frame,
-        config.channel,
-        tx_options,
-        submit_counters,
-    ) {
+    match submit_result {
         Ok(_) => {
             bridge_counters.injected = bridge_counters.injected.saturating_add(1);
             Ok(ProductionRuntimeBridgeTxOutcome {
@@ -2319,6 +2502,22 @@ where
             })
         }
     }
+}
+
+/// SUPERSEDED: the opt-in action-frame TX carrier (`ARC_WFB_TX_CARRIER=action`)
+/// is superseded by the always-on management-frame shim in
+/// `radio_core::rtl8812au::build_tx_packet`, which unconditionally rewrites WFB
+/// data frames to management type (0x40) on the macOS TX path so they radiate
+/// over the air. The action carrier remains in the tree for compatibility but
+/// is no longer required; removing it is a follow-up.
+fn production_action_carrier_enabled() -> bool {
+    matches!(
+        std::env::var("ARC_WFB_TX_CARRIER")
+            .ok()
+            .as_deref()
+            .map(|value| value.trim()),
+        Some("action" | "vendor-action" | "vendor_action")
+    )
 }
 
 fn is_unsupported_runtime_radiotap(error: &TxDatagramError) -> bool {
@@ -2353,6 +2552,12 @@ pub struct ProductionRuntimeFlowConfig {
     pub tx_binds: Vec<SocketAddr>,
     pub duration_ms: u64,
     pub rx_timeout_ms: u64,
+    /// RX liveness watchdog: silence window (ms) after which the RX startup
+    /// kick is re-sent while the runtime is Ready. `0` disables the watchdog.
+    /// Defaults to [`PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS`]; overridable via
+    /// the `ARC_WFB_RX_SILENCE_REKICK_MS` environment variable (see
+    /// [`production_rx_silence_rekick_ms_from_env`]).
+    pub rx_silence_rekick_ms: u64,
     pub tx_burst_limit: u32,
     pub tx_min_interval_us: u64,
     pub max_datagrams: u32,
@@ -2408,6 +2613,25 @@ pub struct ProductionRuntimeFlowExecutionInputs {
     pub heartbeat_led: LedHeartbeatConfig,
     pub process_signal_stop: bool,
     pub external_stop_requested: Option<Arc<AtomicBool>>,
+    /// When set, a consumer can request an RX kick TX from outside the
+    /// runtime loop (e.g. `wfb-link`'s `kick_rx()`): the loop swaps the flag
+    /// to `false` and submits the same RX startup kick frame the liveness
+    /// watchdog uses, subject to the same minimum interval between kicks.
+    pub external_rx_kick_requested: Option<Arc<AtomicBool>>,
+    /// When set, a consumer can request an in-place channel retune from
+    /// outside the runtime loop (e.g. `wfb-link`'s `set_channel()`): `0`
+    /// means no request, any other value is the target channel number. The
+    /// loop swaps the value to `0` in the ReadRx step, validates it against
+    /// the supported-channel registry, reprograms the channel, re-applies TX
+    /// power control, and re-sends the RX startup kick — all without
+    /// restarting the runtime or its helpers. A failed retune leaves the
+    /// radio on the previous channel.
+    pub external_retune_requested: Option<Arc<AtomicU8>>,
+    /// When set, the runtime loop publishes the live channel number here:
+    /// the boot channel before the loop starts, then the new channel after
+    /// each successful retune. Consumers use it to confirm hops and to keep
+    /// restart configurations in lockstep with the live channel.
+    pub external_current_channel: Option<Arc<AtomicU8>>,
 }
 
 impl ProductionRuntimeFlowExecutionInputs {
@@ -2617,6 +2841,21 @@ pub struct ProductionRuntimeRxStartupKickReport {
     pub bytes_written: u64,
 }
 
+/// Outcome of the most recent externally requested in-place channel retune,
+/// surfaced through health snapshots so consumers can confirm (or diagnose)
+/// a hop without restarting the runtime.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ProductionRuntimeRetuneReport {
+    pub requested_channel: u8,
+    pub applied: bool,
+    pub unix_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_sequence_writes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ProductionRuntimeFlowExecutionReport {
@@ -2669,6 +2908,8 @@ pub struct ProductionRuntimeFlowReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rx_startup_kick: Option<ProductionRuntimeRxStartupKickReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_retune: Option<ProductionRuntimeRetuneReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub heartbeat_led: Option<ProductionRuntimeHeartbeatLedReport>,
     pub airtime: ProductionRuntimeAirtimeReport,
     pub receiver_backed_validation_required: bool,
@@ -2706,6 +2947,7 @@ impl ProductionRuntimeFlowReport {
             tx_power_control: execution.tx_power_control,
             tx_calibration_profile: execution.tx_calibration_profile,
             rx_startup_kick: execution.rx_startup_kick,
+            last_retune: None,
             heartbeat_led: execution.heartbeat_led,
             airtime: execution.airtime,
             receiver_backed_validation_required: execution.receiver_backed_validation_required,
@@ -2744,6 +2986,7 @@ impl ProductionRuntimeFlowReport {
             tx_power_control: None,
             tx_calibration_profile: None,
             rx_startup_kick: None,
+            last_retune: None,
             heartbeat_led: None,
             airtime: ProductionRuntimeAirtimeReport::idle(config.airtime_schedule),
             receiver_backed_validation_required: !config.calibration_profile.is_default(),
@@ -2793,6 +3036,8 @@ pub struct ProductionRuntimeServiceHealth {
     pub endpoints: Option<UsbEndpoints>,
     pub channel: Option<Channel>,
     pub bandwidth: Bandwidth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_retune: Option<ProductionRuntimeRetuneReport>,
     pub duration_ms: u64,
     pub ready_file: Option<PathBuf>,
     pub health_file: Option<PathBuf>,
@@ -2834,6 +3079,7 @@ impl ProductionRuntimeServiceHealth {
             endpoints: None,
             channel: Some(config.channel),
             bandwidth: config.bandwidth,
+            last_retune: None,
             duration_ms: config.duration_ms,
             ready_file: config.ready_file.clone(),
             health_file: config.health_file.clone(),
@@ -2874,6 +3120,7 @@ impl ProductionRuntimeServiceHealth {
             endpoints: report.endpoints.clone(),
             channel: report.channel,
             bandwidth: report.bandwidth,
+            last_retune: report.last_retune.clone(),
             duration_ms: report.duration_ms,
             ready_file: report.ready_file.clone(),
             health_file,
@@ -2938,6 +3185,7 @@ impl ProductionRuntimeHealthSnapshotCadence {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn maybe_write_running_production_health<T>(
     config: &ProductionRuntimeFlowConfig,
     session: &RuntimeRadioSession<T>,
@@ -2945,6 +3193,8 @@ fn maybe_write_running_production_health<T>(
     pre_loop: &ProductionRuntimePreLoopReports,
     rx: &RuntimeFlowRxTelemetry,
     tx: &RuntimeFlowTxTelemetry,
+    current_channel: Channel,
+    last_retune: Option<&ProductionRuntimeRetuneReport>,
     cadence: &mut ProductionRuntimeHealthSnapshotCadence,
 ) {
     if config.health_file.is_none() {
@@ -2953,7 +3203,7 @@ fn maybe_write_running_production_health<T>(
     if !cadence.should_write(std::time::Instant::now()) {
         return;
     }
-    let report = production_runtime_flow_report_from_state(
+    let mut report = production_runtime_flow_report_from_state(
         config,
         session,
         "running",
@@ -2965,6 +3215,10 @@ fn maybe_write_running_production_health<T>(
         ProductionRuntimeFlowResult::Pass,
         None,
     );
+    // Running snapshots report the live channel, which can diverge from the
+    // boot channel after an in-place retune.
+    report.channel = Some(current_channel);
+    report.last_retune = last_retune.cloned();
     let health = ProductionRuntimeServiceHealth::from_report(
         &report,
         ProductionRuntimeServiceLifecycle::Running,
@@ -6650,7 +6904,7 @@ where
 }
 
 pub fn run_production_runtime_flow_with_session<T, F>(
-    config: ProductionRuntimeFlowConfig,
+    mut config: ProductionRuntimeFlowConfig,
     inputs: ProductionRuntimeFlowExecutionInputs,
     session: &mut RuntimeRadioSession<T>,
     mut run_phase: F,
@@ -6706,6 +6960,9 @@ where
         .rtl8812au_init
         .as_ref()
         .expect("validated production runtime inputs include init assets");
+    if let Some(live_channel) = inputs.external_current_channel.as_ref() {
+        live_channel.store(config.channel.number, Ordering::SeqCst);
+    }
     let init_config = RuntimeSameSessionInitConfig {
         init_order: init_inputs.init_order,
         channel: config.channel,
@@ -6831,7 +7088,7 @@ where
         }
     }
     if !validation.wfb_loop.rx_forwards.is_empty() {
-        match apply_production_runtime_rx_startup_kick(session, &config) {
+        match apply_production_runtime_rx_startup_kick(session, config.channel, config.bandwidth) {
             Ok(report) => {
                 pre_loop.rx_startup_kick = Some(report);
             }
@@ -6981,6 +7238,15 @@ where
     let mut health_snapshot_cadence = ProductionRuntimeHealthSnapshotCadence::new(
         Duration::from_millis(PRODUCTION_RUNTIME_HEALTH_SNAPSHOT_INTERVAL_MS),
     );
+    let mut rx_watchdog = ProductionRuntimeRxLivenessWatchdog::new(
+        config.rx_silence_rekick_ms,
+        std::time::Instant::now(),
+    );
+    // The live channel: starts at the boot channel and follows successful
+    // in-place retunes. Feeds TX descriptor config, RX radiotap annotation,
+    // watchdog kicks, and health snapshots.
+    let mut current_channel = config.channel;
+    let mut last_retune: Option<ProductionRuntimeRetuneReport> = None;
     let loop_outcome = run_production_bridge_loop(
         ProductionRuntimeBridgeLoopRunConfig::from_bounds(
             config.duration_ms,
@@ -7002,98 +7268,196 @@ where
         },
         |step| -> Result<ProductionRuntimeBridgeLoopStepOutcome, RuntimeRadioError> {
             match step {
-                ProductionRuntimeBridgeLoopStep::TryTx => match tx_receiver.receiver.try_recv() {
-                    Ok(queued) => {
-                        tx.datagrams_received = tx.datagrams_received.saturating_add(1);
-                        apply_production_runtime_tx_bind_datagram(&mut tx, queued.report_index);
-                        let tx_result = {
+                ProductionRuntimeBridgeLoopStep::TryTx => {
+                    match tx_receiver.try_recv_prioritized() {
+                        Ok(queued) => {
+                            tx.datagrams_received = tx.datagrams_received.saturating_add(1);
+                            apply_production_runtime_tx_bind_datagram(&mut tx, queued.report_index);
+                            let tx_result = {
+                                let mut session = session_cell.borrow_mut();
+                                handle_production_bridge_tx_datagram(
+                                    &mut **session,
+                                    &queued,
+                                    ProductionRuntimeBridgeTxConfig {
+                                        channel: current_channel,
+                                        channel_bandwidth: config.bandwidth,
+                                        overrides: ProductionRuntimeBridgeTxOverrides::default(),
+                                    },
+                                    &mut bridge_counters,
+                                    &mut submit_counters,
+                                )
+                            };
+                            match tx_result {
+                                Ok(outcome) => {
+                                    apply_production_runtime_tx_bind_outcome(
+                                        &mut tx,
+                                        queued.report_index,
+                                        outcome.metadata.is_some(),
+                                        false,
+                                        outcome.metadata.is_none(),
+                                    );
+                                    observe_production_runtime_tx_metadata(
+                                        &mut tx,
+                                        outcome.metadata.as_ref(),
+                                    );
+                                    bridge_counters = outcome.bridge_counters;
+                                    submit_counters = outcome.submit_counters;
+                                    apply_production_runtime_tx_telemetry(
+                                        &mut tx,
+                                        &bridge_counters,
+                                        &submit_counters,
+                                    );
+                                    maybe_write_running_production_health(
+                                        &config,
+                                        &**session_cell.borrow(),
+                                        init_telemetry,
+                                        &pre_loop,
+                                        &rx,
+                                        &tx,
+                                        current_channel,
+                                        last_retune.as_ref(),
+                                        &mut health_snapshot_cadence,
+                                    );
+                                    Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                                }
+                                Err(error) => {
+                                    apply_production_runtime_tx_bind_outcome(
+                                        &mut tx,
+                                        queued.report_index,
+                                        false,
+                                        true,
+                                        true,
+                                    );
+                                    observe_production_runtime_tx_metadata(
+                                        &mut tx,
+                                        error.metadata.as_ref(),
+                                    );
+                                    bridge_counters = error.bridge_counters;
+                                    submit_counters = error.submit_counters;
+                                    apply_production_runtime_tx_telemetry(
+                                        &mut tx,
+                                        &bridge_counters,
+                                        &submit_counters,
+                                    );
+                                    maybe_write_running_production_health(
+                                        &config,
+                                        &**session_cell.borrow(),
+                                        init_telemetry,
+                                        &pre_loop,
+                                        &rx,
+                                        &tx,
+                                        current_channel,
+                                        last_retune.as_ref(),
+                                        &mut health_snapshot_cadence,
+                                    );
+                                    Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                                }
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            Ok(ProductionRuntimeBridgeLoopStepOutcome::TxEmpty)
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            Ok(ProductionRuntimeBridgeLoopStepOutcome::TxDisconnected)
+                        }
+                    }
+                }
+                ProductionRuntimeBridgeLoopStep::ReadRx { timeout } => {
+                    // Consumer-requested in-place retune, serviced before the
+                    // watchdog so the post-retune kick and liveness reset use
+                    // the new channel. Fail-safe: a failed retune logs loudly
+                    // and leaves the radio on the previous channel; the
+                    // bridge loop never aborts on a retune error.
+                    let retune_requested = inputs
+                        .external_retune_requested
+                        .as_ref()
+                        .map_or(0, |request| request.swap(0, Ordering::SeqCst));
+                    if retune_requested != 0 && retune_requested != current_channel.number {
+                        let retune_result = production_runtime_validate_retune_channel(
+                            retune_requested,
+                            config.bandwidth,
+                        )
+                        .and_then(|channel| {
                             let mut session = session_cell.borrow_mut();
-                            handle_production_bridge_tx_datagram(
+                            production_runtime_retune(
                                 &mut **session,
-                                &queued,
-                                ProductionRuntimeBridgeTxConfig {
-                                    channel: config.channel,
-                                    channel_bandwidth: config.bandwidth,
-                                    overrides: ProductionRuntimeBridgeTxOverrides::default(),
-                                },
-                                &mut bridge_counters,
-                                &mut submit_counters,
+                                init_inputs,
+                                &inputs.tx_power_control,
+                                channel,
+                                config.bandwidth,
                             )
-                        };
-                        match tx_result {
-                            Ok(outcome) => {
-                                apply_production_runtime_tx_bind_outcome(
-                                    &mut tx,
-                                    queued.report_index,
-                                    outcome.metadata.is_some(),
-                                    false,
-                                    outcome.metadata.is_none(),
-                                );
-                                observe_production_runtime_tx_metadata(
-                                    &mut tx,
-                                    outcome.metadata.as_ref(),
-                                );
-                                bridge_counters = outcome.bridge_counters;
-                                submit_counters = outcome.submit_counters;
-                                apply_production_runtime_tx_telemetry(
-                                    &mut tx,
-                                    &bridge_counters,
-                                    &submit_counters,
-                                );
-                                maybe_write_running_production_health(
-                                    &config,
-                                    &**session_cell.borrow(),
-                                    init_telemetry,
-                                    &pre_loop,
-                                    &rx,
-                                    &tx,
-                                    &mut health_snapshot_cadence,
-                                );
-                                Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                            .map(|outcome| (channel, outcome))
+                        });
+                        let retune_unix_ms = runtime_unix_ms();
+                        match retune_result {
+                            Ok((channel, outcome)) => {
+                                current_channel = channel;
+                                if let Some(live_channel) = inputs.external_current_channel.as_ref()
+                                {
+                                    live_channel.store(channel.number, Ordering::SeqCst);
+                                }
+                                // The retune submitted its own RX kick; reset
+                                // the watchdog so silence is measured from
+                                // the hop, not the pre-hop stream.
+                                let retune_now = std::time::Instant::now();
+                                rx_watchdog.record_kick(retune_now);
+                                rx_watchdog.record_rx(retune_now);
+                                rx.rx_rekick_count = rx_watchdog.rekick_count();
+                                rx.last_rekick_unix_ms = Some(retune_unix_ms);
+                                last_retune = Some(ProductionRuntimeRetuneReport {
+                                    requested_channel: retune_requested,
+                                    applied: true,
+                                    unix_ms: retune_unix_ms,
+                                    channel_sequence_writes: Some(outcome.channel_sequence_writes),
+                                    error: None,
+                                });
                             }
                             Err(error) => {
-                                apply_production_runtime_tx_bind_outcome(
-                                    &mut tx,
-                                    queued.report_index,
-                                    false,
-                                    true,
-                                    true,
+                                eprintln!(
+                                    "wfb-radio-runtime: in-place retune to channel {} failed ({}: {}); staying on channel {}",
+                                    retune_requested,
+                                    error.code,
+                                    error.message,
+                                    current_channel.number
                                 );
-                                observe_production_runtime_tx_metadata(
-                                    &mut tx,
-                                    error.metadata.as_ref(),
-                                );
-                                bridge_counters = error.bridge_counters;
-                                submit_counters = error.submit_counters;
-                                apply_production_runtime_tx_telemetry(
-                                    &mut tx,
-                                    &bridge_counters,
-                                    &submit_counters,
-                                );
-                                maybe_write_running_production_health(
-                                    &config,
-                                    &**session_cell.borrow(),
-                                    init_telemetry,
-                                    &pre_loop,
-                                    &rx,
-                                    &tx,
-                                    &mut health_snapshot_cadence,
-                                );
-                                Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                                last_retune = Some(ProductionRuntimeRetuneReport {
+                                    requested_channel: retune_requested,
+                                    applied: false,
+                                    unix_ms: retune_unix_ms,
+                                    channel_sequence_writes: None,
+                                    error: Some(format!("{}: {}", error.code, error.message)),
+                                });
                             }
                         }
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxEmpty)
+                    // RX liveness watchdog + consumer-requested kicks. The
+                    // loop only runs after the Ready marker, so lifecycle is
+                    // Ready here. Kick submission is best-effort: a failed
+                    // kick TX must never abort the bridge loop.
+                    let external_kick_requested = inputs
+                        .external_rx_kick_requested
+                        .as_ref()
+                        .is_some_and(|flag| flag.swap(false, Ordering::SeqCst));
+                    let kick_now = std::time::Instant::now();
+                    if rx_watchdog.should_rekick(kick_now, true)
+                        || (external_kick_requested && rx_watchdog.kick_allowed(kick_now))
+                    {
+                        let kick_result = {
+                            let mut session = session_cell.borrow_mut();
+                            apply_production_runtime_rx_startup_kick(
+                                &mut **session,
+                                current_channel,
+                                config.bandwidth,
+                            )
+                        };
+                        rx_watchdog.record_kick(kick_now);
+                        rx.rx_rekick_count = rx_watchdog.rekick_count();
+                        rx.last_rekick_unix_ms = Some(runtime_unix_ms());
+                        drop(kick_result);
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxDisconnected)
-                    }
-                },
-                ProductionRuntimeBridgeLoopStep::ReadRx { timeout } => {
                     let read_result = {
                         let mut session = session_cell.borrow_mut();
-                        session.read_rx_packets(config.channel, &mut rx_buf, timeout)
+                        session.read_rx_packets(current_channel, &mut rx_buf, timeout)
                     };
                     match read_result {
                         Ok(read) if read.bytes_read == 0 => {
@@ -7105,12 +7469,15 @@ where
                                 &pre_loop,
                                 &rx,
                                 &tx,
+                                current_channel,
+                                last_retune.as_ref(),
                                 &mut health_snapshot_cadence,
                             );
                             Ok(ProductionRuntimeBridgeLoopStepOutcome::RxRead)
                         }
                         Ok(read) => {
                             rx.buffers_read = rx.buffers_read.saturating_add(1);
+                            rx_watchdog.record_rx(std::time::Instant::now());
                             match process_production_rx_packet_outcomes(
                                 &read.packets,
                                 &mut rx_forwards,
@@ -7138,6 +7505,8 @@ where
                                         &pre_loop,
                                         &rx,
                                         &tx,
+                                        current_channel,
+                                        last_retune.as_ref(),
                                         &mut health_snapshot_cadence,
                                     );
                                     Ok(ProductionRuntimeBridgeLoopStepOutcome::RxRead)
@@ -7154,6 +7523,8 @@ where
                                 &pre_loop,
                                 &rx,
                                 &tx,
+                                current_channel,
+                                last_retune.as_ref(),
                                 &mut health_snapshot_cadence,
                             );
                             Ok(ProductionRuntimeBridgeLoopStepOutcome::RxTimeout)
@@ -7177,6 +7548,9 @@ where
         },
     );
     let session = session_cell.into_inner();
+    // Exit reports and health reflect the live channel, which can diverge
+    // from the boot channel after an in-place retune.
+    config.channel = current_channel;
     heartbeat.turn_off(&&session.transport);
     let heartbeat_led = Some(ProductionRuntimeHeartbeatLedReport {
         enabled: heartbeat.config().enabled,
@@ -7196,7 +7570,7 @@ where
                 .sum();
             apply_production_runtime_tx_telemetry(&mut tx, &bridge_counters, &submit_counters);
             apply_production_runtime_tx_ingress_telemetry(&mut tx, tx_receiver.telemetry());
-            return production_runtime_flow_report_from_state_with_health(
+            return production_runtime_flow_report_from_state_with_airtime_and_health(
                 &config,
                 session,
                 "not_started",
@@ -7205,6 +7579,8 @@ where
                 heartbeat_led,
                 rx,
                 tx,
+                ProductionRuntimeAirtimeReport::idle(config.airtime_schedule),
+                last_retune,
                 ProductionRuntimeFlowResult::Fail,
                 Some(error),
             );
@@ -7233,6 +7609,7 @@ where
             tx_allowed_iterations: loop_outcome.airtime_tx_allowed_iterations,
             tx_gated_iterations: loop_outcome.airtime_tx_gated_iterations,
         },
+        last_retune,
         ProductionRuntimeFlowResult::Pass,
         None,
     )
@@ -7293,9 +7670,177 @@ where
     run_rtl8812au_monitor_opmode(&registers, counters).map(|_| ())
 }
 
+/// Environment variable naming a directory that takes precedence for radio
+/// init assets (firmware image, Realtek init-table sources).
+pub const PRODUCTION_ASSET_DIR_ENV: &str = "ARC_WFB_ASSET_DIR";
+
+/// Per-user application support directory used as the stable home for radio
+/// init assets: `~/Library/Application Support/arc-wfb` on macOS (other Unix
+/// platforms use `~/.local/share/arc-wfb`). Unlike `/tmp`, this directory
+/// survives a reboot, so first launch after a macOS restart does not fail
+/// with missing firmware/init tables.
+pub fn production_asset_app_support_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    let home = PathBuf::from(home);
+    if cfg!(target_os = "macos") {
+        Some(home.join("Library/Application Support/arc-wfb"))
+    } else {
+        Some(home.join(".local/share/arc-wfb"))
+    }
+}
+
+/// Resolve a radio init asset path from stable locations before falling back
+/// to the configured legacy location.
+///
+/// Resolution order for paths under `/tmp` (the legacy staging area macOS
+/// purges on reboot):
+/// 1. `$ARC_WFB_ASSET_DIR/<relative path>`
+/// 2. `~/Library/Application Support/arc-wfb/<relative path>`
+/// 3. the configured `/tmp` path itself
+///
+/// When the asset is found only in `/tmp`, it is copied into the application
+/// support directory (best effort; failures are logged to stderr) so the next
+/// launch after a reboot finds it in the stable location. Paths outside
+/// `/tmp` are returned unchanged.
+pub fn resolve_production_asset_path(configured: &Path) -> PathBuf {
+    resolve_production_asset_path_with(
+        configured,
+        std::env::var_os(PRODUCTION_ASSET_DIR_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        production_asset_app_support_dir(),
+    )
+}
+
+fn resolve_production_asset_path_with(
+    configured: &Path,
+    env_asset_dir: Option<PathBuf>,
+    app_support_dir: Option<PathBuf>,
+) -> PathBuf {
+    let Ok(relative) = configured.strip_prefix("/tmp") else {
+        return configured.to_path_buf();
+    };
+    if let Some(dir) = env_asset_dir {
+        let candidate = dir.join(relative);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(dir) = app_support_dir.as_ref() {
+        let candidate = dir.join(relative);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if configured.is_file() {
+        // Found only in the legacy /tmp location: copy through into the
+        // stable app-support directory so the asset survives the next
+        // reboot. Best effort — the current run proceeds from /tmp.
+        if let Some(dir) = app_support_dir {
+            let destination = dir.join(relative);
+            if let Err(error) = destination
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::copy(configured, &destination).map(|_| ()))
+            {
+                eprintln!(
+                    "wfb-radio-runtime: failed to copy asset {} into stable dir {}: {error}",
+                    configured.display(),
+                    destination.display()
+                );
+            }
+        }
+    }
+    configured.to_path_buf()
+}
+
+/// Resolve the RX liveness watchdog silence window from
+/// `ARC_WFB_RX_SILENCE_REKICK_MS`, falling back to
+/// [`PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS`]. A value of `0` disables the
+/// watchdog.
+pub fn production_rx_silence_rekick_ms_from_env() -> u64 {
+    std::env::var(PRODUCTION_RX_SILENCE_REKICK_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS)
+}
+
+/// Pure trigger/rate-limit state for the RX liveness watchdog.
+///
+/// The production bridge loop records every observed RX frame via
+/// [`Self::record_rx`]; when no RX frame has been observed for the configured
+/// silence window while the runtime lifecycle is Ready, [`Self::should_rekick`]
+/// requests a re-send of the RX startup kick. Kicks (watchdog-triggered or
+/// externally requested) are rate-limited to a minimum interval and counted so
+/// the health snapshot can expose `rx_rekick_count` / `last_rekick_unix_ms`.
+#[derive(Debug, Clone)]
+pub struct ProductionRuntimeRxLivenessWatchdog {
+    silence_window: Duration,
+    min_kick_interval: Duration,
+    last_rx_at: std::time::Instant,
+    last_kick_at: Option<std::time::Instant>,
+    rekick_count: u64,
+}
+
+impl ProductionRuntimeRxLivenessWatchdog {
+    pub fn new(silence_window_ms: u64, started_at: std::time::Instant) -> Self {
+        Self {
+            silence_window: Duration::from_millis(silence_window_ms),
+            min_kick_interval: Duration::from_millis(PRODUCTION_RX_REKICK_MIN_INTERVAL_MS),
+            last_rx_at: started_at,
+            last_kick_at: None,
+            rekick_count: 0,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.silence_window.is_zero()
+    }
+
+    /// Record an observed RX frame; resets the silence window.
+    pub fn record_rx(&mut self, now: std::time::Instant) {
+        self.last_rx_at = now;
+    }
+
+    /// Whether the rate limit allows submitting a kick at `now` (minimum
+    /// interval between kicks, watchdog-triggered or external).
+    pub fn kick_allowed(&self, now: std::time::Instant) -> bool {
+        self.last_kick_at.map_or(true, |last| {
+            now.saturating_duration_since(last) >= self.min_kick_interval
+        })
+    }
+
+    /// Whether the watchdog should re-send the RX startup kick: lifecycle is
+    /// Ready, RX has been silent past the window, and the rate limit allows
+    /// another kick.
+    pub fn should_rekick(&self, now: std::time::Instant, lifecycle_ready: bool) -> bool {
+        if !lifecycle_ready || !self.enabled() {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_rx_at) < self.silence_window {
+            return false;
+        }
+        self.kick_allowed(now)
+    }
+
+    /// Record a submitted kick (attempted, regardless of submit outcome).
+    pub fn record_kick(&mut self, now: std::time::Instant) {
+        self.last_kick_at = Some(now);
+        self.rekick_count = self.rekick_count.saturating_add(1);
+    }
+
+    pub fn rekick_count(&self) -> u64 {
+        self.rekick_count
+    }
+}
+
 fn apply_production_runtime_rx_startup_kick<T>(
     session: &mut RuntimeRadioSession<T>,
-    config: &ProductionRuntimeFlowConfig,
+    channel: Channel,
+    channel_bandwidth: Bandwidth,
 ) -> Result<ProductionRuntimeRxStartupKickReport, RuntimeRadioError>
 where
     T: UsbBulkTransfer,
@@ -7303,7 +7848,7 @@ where
     let tx_options = TxOptions {
         rate: TxRate::Ofdm6m,
         bandwidth: Bandwidth::Mhz20,
-        channel_bandwidth: Some(config.bandwidth),
+        channel_bandwidth: Some(channel_bandwidth),
         queue: TxQueue::Mgnt,
         retries: 0,
         no_retry: true,
@@ -7313,7 +7858,7 @@ where
     let mut counters = TxSubmitCounters::default();
     session.submit_80211_frame(
         &PRODUCTION_RX_STARTUP_KICK_FRAME,
-        config.channel,
+        channel,
         tx_options,
         &mut counters,
     )?;
@@ -7325,6 +7870,77 @@ where
         submitted: counters.submitted,
         failed: counters.failed,
         bytes_written: counters.bytes_written,
+    })
+}
+
+/// Validate an externally requested retune target against the supported
+/// channel registry and the running bandwidth before any RF register is
+/// touched: a corrupt hop request must never brick the RF state.
+fn production_runtime_validate_retune_channel(
+    number: u8,
+    bandwidth: Bandwidth,
+) -> Result<Channel, RuntimeRadioError> {
+    let channel = Channel::from_number(number).map_err(|error| {
+        RuntimeRadioError::new(
+            "invalid_retune_channel",
+            format!("invalid retune channel: {error}"),
+        )
+    })?;
+    if !channel.supports_bandwidth(bandwidth) {
+        return Err(RuntimeRadioError::new(
+            "unsupported_retune_bandwidth",
+            format!(
+                "channel {} does not support {} MHz bandwidth",
+                channel.number,
+                bandwidth.mhz()
+            ),
+        ));
+    }
+    Ok(channel)
+}
+
+#[derive(Debug)]
+struct ProductionRuntimeRetuneOutcome {
+    channel_sequence_writes: usize,
+}
+
+/// In-place mid-session channel retune: reprogram the channel/bandwidth
+/// registers (the band switch short-circuits within-band), re-apply TX power
+/// control so no channel comes up at the PHY default power, and re-send the
+/// RX startup kick on the new channel to wake RX DMA. The caller owns
+/// fail-safe semantics: on error the loop stays on the previous channel.
+fn production_runtime_retune<T>(
+    session: &mut RuntimeRadioSession<T>,
+    init_inputs: &ProductionRuntimeRtl8812auInitInputs,
+    tx_power_control: &ProductionRuntimeTxPowerControlInput,
+    channel: Channel,
+    bandwidth: Bandwidth,
+) -> Result<ProductionRuntimeRetuneOutcome, RuntimeRadioError>
+where
+    T: UsbBulkTransfer,
+    for<'a> &'a T: Rtl8812auUsbTransport,
+{
+    let channel_sequence_writes = {
+        let registers =
+            Rtl8812auRegisterAccess::new(&session.transport).with_timeout(init_inputs.init_timeout);
+        production_channel_sequence(
+            &registers,
+            &mut session.counters,
+            channel,
+            bandwidth,
+            init_inputs.rfe_type,
+            &init_inputs.radioa_plan,
+            &init_inputs.radiob_plan,
+        )?
+    };
+    apply_production_runtime_tx_power_control(
+        &session.transport,
+        &mut session.counters,
+        tx_power_control,
+    )?;
+    apply_production_runtime_rx_startup_kick(session, channel, bandwidth)?;
+    Ok(ProductionRuntimeRetuneOutcome {
+        channel_sequence_writes,
     })
 }
 
@@ -7536,6 +8152,8 @@ fn apply_production_runtime_tx_ingress_telemetry(
     tx.ingress_datagrams_received = ingress.datagrams_received;
     tx.ingress_bytes_received = ingress.bytes_received;
     tx.ingress_queue_send_failed = ingress.queue_send_failed;
+    tx.last_ingress_rx_unix_ms = ingress.last_datagram_rx_unix_ms;
+    tx.last_priority_ingress_rx_unix_ms = ingress.last_priority_datagram_rx_unix_ms;
     tx.ingress_pending_datagrams = ingress
         .datagrams_received
         .saturating_sub(tx.datagrams_received);
@@ -7545,11 +8163,17 @@ fn observe_production_runtime_tx_metadata(
     tx: &mut RuntimeFlowTxTelemetry,
     metadata: Option<&ProductionRuntimeBridgeTxDatagramMetadata>,
 ) {
-    let Some(observation) = metadata.and_then(|metadata| metadata.wfb_channel_observation.clone())
-    else {
+    let Some(metadata) = metadata else {
         return;
     };
-    merge_runtime_wfb_channel_observations(&mut tx.wfb_channel_observations, vec![observation]);
+    tx.last_ingress_rx_unix_ms = Some(metadata.ingress_rx_unix_ms);
+    tx.last_submit_unix_ms = Some(metadata.submit_unix_ms);
+    tx.last_ingress_to_submit_ms = Some(metadata.ingress_to_submit_ms);
+    tx.last_submit_duration_ms = Some(metadata.submit_duration_ms);
+
+    if let Some(observation) = metadata.wfb_channel_observation.clone() {
+        merge_runtime_wfb_channel_observations(&mut tx.wfb_channel_observations, vec![observation]);
+    }
 }
 
 fn production_runtime_init_telemetry(
@@ -7611,6 +8235,7 @@ fn production_runtime_flow_report_from_state_with_health<T>(
         rx,
         tx,
         ProductionRuntimeAirtimeReport::idle(config.airtime_schedule),
+        None,
         result,
         error,
     )
@@ -7626,6 +8251,7 @@ fn production_runtime_flow_report_from_state_with_airtime_and_health<T>(
     rx: RuntimeFlowRxTelemetry,
     tx: RuntimeFlowTxTelemetry,
     airtime: ProductionRuntimeAirtimeReport,
+    last_retune: Option<ProductionRuntimeRetuneReport>,
     result: ProductionRuntimeFlowResult,
     error: Option<RuntimeRadioError>,
 ) -> ProductionRuntimeFlowReport {
@@ -7633,7 +8259,7 @@ fn production_runtime_flow_report_from_state_with_airtime_and_health<T>(
         ProductionRuntimeFlowResult::Pass => ProductionRuntimeServiceLifecycle::ExitedPass,
         ProductionRuntimeFlowResult::Fail => ProductionRuntimeServiceLifecycle::ExitedFail,
     };
-    let report = production_runtime_flow_report_from_state_with_airtime(
+    let mut report = production_runtime_flow_report_from_state_with_airtime(
         config,
         session,
         stop_reason,
@@ -7646,6 +8272,7 @@ fn production_runtime_flow_report_from_state_with_airtime_and_health<T>(
         result,
         error,
     );
+    report.last_retune = last_retune;
     production_runtime_report_with_health(config, report, lifecycle)
 }
 
@@ -13848,8 +14475,13 @@ mod tests {
     use std::{
         cell::RefCell,
         collections::BTreeMap,
+        fs,
         net::{SocketAddr, UdpSocket},
-        path::PathBuf,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicBool, AtomicU8, Ordering},
+            mpsc, Arc,
+        },
         time::Duration,
     };
 
@@ -13865,8 +14497,9 @@ mod tests {
         bind_production_tx_ingress_sockets, create_production_rx_forward_runtimes,
         handle_production_bridge_tx_datagram, macos_usbhost_adapter_info, macos_usbhost_endpoints,
         open_android_usbhost_transport, plan_production_wfb_loop,
-        process_production_rx_packet_outcomes, run_production_bridge_loop,
-        run_production_runtime_flow, run_production_runtime_flow_with_session, runtime_unix_ms,
+        process_production_rx_packet_outcomes, production_tx_datagram_matches_priority_ports,
+        run_production_bridge_loop, run_production_runtime_flow,
+        run_production_runtime_flow_with_session, runtime_unix_ms, runtime_wfb_channel_observation,
         spawn_production_tx_ingress_receivers, write_production_runtime_ready_marker,
         write_production_runtime_service_health, AndroidUsbHostConfig, MacosUsbHostConfig,
         ProductionRuntimeAirtimeMode, ProductionRuntimeAirtimeReport,
@@ -13883,6 +14516,7 @@ mod tests {
         ProductionRuntimeRxForwardPlan, ProductionRuntimeRxForwardSnapshot,
         ProductionRuntimeServiceHealth, ProductionRuntimeServiceLifecycle,
         ProductionRuntimeServiceOperatorAction, ProductionRuntimeTddWindow,
+        ProductionRuntimeTxIngressReceiver, ProductionRuntimeTxIngressSharedCounters,
         ProductionRuntimeUsbBackend, ProductionRuntimeUsbConfig, ProductionRuntimeWfbLoopConfig,
         Rtl8812auInitOrder, Rtl8812auInitPhase, Rtl8812auTxPowerControlMode,
         RuntimeFlowRxTelemetry, RuntimeFlowTxTelemetry, RuntimeRadioCounters, RuntimeRadioError,
@@ -13894,7 +14528,8 @@ mod tests {
     };
 
     use wfb_bridge::{
-        build_wfb_data_header, RxCounters, RxForwardConfig, TxCounters, WfbChannelId,
+        build_wfb_data_header, parse_tx_datagram, RxCounters, RxForwardConfig, TxCounters,
+        WfbChannelId,
     };
 
     #[derive(Debug, Default)]
@@ -15347,12 +15982,16 @@ mod tests {
             extension_frames: 5,
             wfb_channel_observations: Vec::new(),
             last_rx_unix_ms: Some(1234),
+            rx_rekick_count: 0,
+            last_rekick_unix_ms: None,
         };
         let tx = RuntimeFlowTxTelemetry {
             ingress_datagrams_received: 5,
             ingress_bytes_received: 4096,
             ingress_queue_send_failed: 0,
             ingress_pending_datagrams: 0,
+            last_ingress_rx_unix_ms: Some(4567),
+            last_priority_ingress_rx_unix_ms: Some(4567),
             datagrams_received: 5,
             submitted_frames: 5,
             failed_submissions: 0,
@@ -15361,6 +16000,8 @@ mod tests {
             wfb_channel_observations: Vec::new(),
             tx_binds: Vec::new(),
             last_submit_unix_ms: Some(5678),
+            last_ingress_to_submit_ms: Some(12),
+            last_submit_duration_ms: Some(1),
         };
 
         assert_eq!(rx.forwarded_payloads, 3);
@@ -15387,6 +16028,7 @@ mod tests {
             tx_binds: vec!["127.0.0.1:5601".parse().expect("tx bind")],
             duration_ms: 10_000,
             rx_timeout_ms: 20,
+            rx_silence_rekick_ms: super::PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS,
             tx_burst_limit: 8,
             tx_min_interval_us: 0,
             max_datagrams: 0,
@@ -15807,6 +16449,8 @@ mod tests {
                     ingress_bytes_received: 64,
                     ingress_queue_send_failed: 0,
                     ingress_pending_datagrams: 0,
+                    last_ingress_rx_unix_ms: None,
+                    last_priority_ingress_rx_unix_ms: None,
                     datagrams_received: 1,
                     submitted_frames: 1,
                     failed_submissions: 0,
@@ -15815,6 +16459,8 @@ mod tests {
                     wfb_channel_observations: Vec::new(),
                     tx_binds: Vec::new(),
                     last_submit_unix_ms: None,
+                    last_ingress_to_submit_ms: None,
+                    last_submit_duration_ms: None,
                 },
                 counters: RuntimeRadioCounters::default(),
                 result: ProductionRuntimeFlowResult::Pass,
@@ -15882,6 +16528,8 @@ mod tests {
                     ingress_bytes_received: 64,
                     ingress_queue_send_failed: 0,
                     ingress_pending_datagrams: 0,
+                    last_ingress_rx_unix_ms: None,
+                    last_priority_ingress_rx_unix_ms: None,
                     datagrams_received: 1,
                     submitted_frames: 1,
                     failed_submissions: 0,
@@ -15890,6 +16538,8 @@ mod tests {
                     wfb_channel_observations: Vec::new(),
                     tx_binds: Vec::new(),
                     last_submit_unix_ms: None,
+                    last_ingress_to_submit_ms: None,
+                    last_submit_duration_ms: None,
                 },
                 counters: RuntimeRadioCounters::default(),
                 result: ProductionRuntimeFlowResult::Pass,
@@ -15965,6 +16615,8 @@ mod tests {
             &super::ProductionRuntimePreLoopReports::default(),
             &rx,
             &tx,
+            config.channel,
+            None,
             &mut cadence,
         );
 
@@ -15993,6 +16645,8 @@ mod tests {
             &super::ProductionRuntimePreLoopReports::default(),
             &RuntimeFlowRxTelemetry::default(),
             &RuntimeFlowTxTelemetry::default(),
+            config.channel,
+            None,
             &mut cadence,
         );
 
@@ -16264,6 +16918,197 @@ mod tests {
         assert_eq!(marker["tx_calibration_profile_applied"], true);
     }
 
+    /// MockTransport pre-programmed with the preflight state the channel
+    /// sequence requires mid-session: MAC blocks enabled, firmware ready,
+    /// BB ready, and the CCK check reporting the 5 GHz band (so a
+    /// within-band retune short-circuits the band switch).
+    fn retune_capable_transport() -> MockTransport {
+        let transport = MockTransport::default();
+        transport.insert_u32(super::REG_CR, u32::from(super::CR_ENABLE_BITS));
+        transport.insert_u8(
+            super::REG_MCUFWDL,
+            super::RAM_DL_SEL | super::BIT6 | super::BIT1,
+        );
+        transport.insert_u8(
+            super::REG_SYS_FUNC_EN,
+            super::FEN_USBA | super::FEN_BB_GLB_RSTN | super::FEN_BBRSTB,
+        );
+        transport.insert_u8(super::REG_CCK_CHECK_8812, super::BIT7);
+        transport
+    }
+
+    fn rf_plan_with_chnlbw_base(kind: RealtekTableKind) -> RealtekTablePlan {
+        let mut plan = empty_realtek_table_plan(kind);
+        plan.actions.push(radio_core::RealtekTableAction {
+            pair_index: 0,
+            kind: radio_core::RealtekTableActionKind::Write,
+            address: super::RF_CHNLBW_JAGUAR,
+            address_hex: "0x018".to_string(),
+            bitmask: None,
+            bitmask_hex: None,
+            data: Some(0x0000_0024),
+            data_hex: Some("0x00024".to_string()),
+            delay_us: None,
+        });
+        plan
+    }
+
+    #[test]
+    fn retune_channel_validation_rejects_unsupported_channel_and_bandwidth() {
+        let channel = super::production_runtime_validate_retune_channel(149, Bandwidth::Mhz20)
+            .expect("channel 149 at 20 MHz is supported");
+        assert_eq!(channel.number, 149);
+        assert_eq!(channel.band, Band::Ghz5);
+
+        let unsupported = super::production_runtime_validate_retune_channel(151, Bandwidth::Mhz20)
+            .expect_err("channel 151 is not in the supported channel registry");
+        assert_eq!(unsupported.code, "invalid_retune_channel");
+
+        let bad_bandwidth =
+            super::production_runtime_validate_retune_channel(165, Bandwidth::Mhz80)
+                .expect_err("channel 165 does not support 80 MHz");
+        assert_eq!(bad_bandwidth.code, "unsupported_retune_bandwidth");
+    }
+
+    #[test]
+    fn production_runtime_flow_services_external_retune_request() {
+        let health_path = std::env::temp_dir().join(format!(
+            "wfb-radio-runtime-retune-health-{}-{}.json",
+            std::process::id(),
+            runtime_unix_ms()
+        ));
+        let mut config = production_runtime_short_flow_config();
+        config.ready_file = None;
+        config.health_file = Some(health_path.clone());
+        config.duration_ms = 50;
+        let mut inputs = production_runtime_execution_inputs();
+        let init = inputs.rtl8812au_init.as_mut().expect("init inputs");
+        init.radioa_plan = rf_plan_with_chnlbw_base(RealtekTableKind::RfRadioA);
+        init.radiob_plan = rf_plan_with_chnlbw_base(RealtekTableKind::RfRadioB);
+        inputs.tx_power_control = super::ProductionRuntimeTxPowerControlInput::ManualIndex {
+            path: super::Rtl8812auRfPath::Both,
+            index: 0x2a,
+        };
+        let retune_requested = Arc::new(AtomicU8::new(149));
+        let current_channel = Arc::new(AtomicU8::new(0));
+        inputs.external_retune_requested = Some(Arc::clone(&retune_requested));
+        inputs.external_current_channel = Some(Arc::clone(&current_channel));
+        let mut session = runtime_tx_session(retune_capable_transport());
+
+        let report = run_production_runtime_flow_with_session(
+            config,
+            inputs,
+            &mut session,
+            complete_runtime_init_phase,
+        );
+        let health: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&health_path).expect("health artifact"))
+                .expect("health JSON");
+        let _ = std::fs::remove_file(&health_path);
+
+        assert_eq!(
+            report.result,
+            ProductionRuntimeFlowResult::Pass,
+            "{report:#?}"
+        );
+        assert_eq!(
+            retune_requested.load(Ordering::SeqCst),
+            0,
+            "retune request must be swapped to none once serviced"
+        );
+        assert_eq!(
+            current_channel.load(Ordering::SeqCst),
+            149,
+            "live channel atomic follows the hop"
+        );
+        assert_eq!(report.channel.map(|channel| channel.number), Some(149));
+        let last_retune = report.last_retune.as_ref().expect("retune outcome");
+        assert!(last_retune.applied);
+        assert_eq!(last_retune.requested_channel, 149);
+        assert!(last_retune.error.is_none());
+        assert!(
+            last_retune
+                .channel_sequence_writes
+                .is_some_and(|writes| writes > 0),
+            "channel sequence must issue register writes"
+        );
+        assert_eq!(health["channel"]["number"], 149);
+        assert_eq!(health["last_retune"]["applied"], true);
+        assert_eq!(health["last_retune"]["requested_channel"], 149);
+    }
+
+    #[test]
+    fn production_runtime_flow_retune_failure_stays_on_previous_channel() {
+        let mut config = production_runtime_short_flow_config();
+        config.ready_file = None;
+        config.duration_ms = 50;
+        // Default execution inputs carry empty RF table plans and the mock
+        // transport reports an unpowered MAC, so the retune fails inside the
+        // channel sequence after validation passes.
+        let mut inputs = production_runtime_execution_inputs();
+        let retune_requested = Arc::new(AtomicU8::new(149));
+        let current_channel = Arc::new(AtomicU8::new(0));
+        inputs.external_retune_requested = Some(Arc::clone(&retune_requested));
+        inputs.external_current_channel = Some(Arc::clone(&current_channel));
+        let mut session = runtime_tx_session(MockTransport::default());
+
+        let report = run_production_runtime_flow_with_session(
+            config,
+            inputs,
+            &mut session,
+            complete_runtime_init_phase,
+        );
+
+        assert_eq!(
+            report.result,
+            ProductionRuntimeFlowResult::Pass,
+            "a failed retune must never abort the bridge loop: {report:#?}"
+        );
+        assert_eq!(retune_requested.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            current_channel.load(Ordering::SeqCst),
+            36,
+            "live channel stays on the boot channel after a failed retune"
+        );
+        assert_eq!(report.channel.map(|channel| channel.number), Some(36));
+        let last_retune = report.last_retune.as_ref().expect("retune outcome");
+        assert!(!last_retune.applied);
+        assert_eq!(last_retune.requested_channel, 149);
+        assert!(last_retune.error.is_some());
+    }
+
+    #[test]
+    fn production_runtime_flow_retune_to_current_channel_is_a_noop() {
+        let mut config = production_runtime_short_flow_config();
+        config.ready_file = None;
+        config.duration_ms = 50;
+        let mut inputs = production_runtime_execution_inputs();
+        let retune_requested = Arc::new(AtomicU8::new(36));
+        let current_channel = Arc::new(AtomicU8::new(0));
+        inputs.external_retune_requested = Some(Arc::clone(&retune_requested));
+        inputs.external_current_channel = Some(Arc::clone(&current_channel));
+        let mut session = runtime_tx_session(MockTransport::default());
+
+        let report = run_production_runtime_flow_with_session(
+            config,
+            inputs,
+            &mut session,
+            complete_runtime_init_phase,
+        );
+
+        assert_eq!(
+            report.result,
+            ProductionRuntimeFlowResult::Pass,
+            "{report:#?}"
+        );
+        assert_eq!(retune_requested.load(Ordering::SeqCst), 0);
+        assert_eq!(current_channel.load(Ordering::SeqCst), 36);
+        assert!(
+            report.last_retune.is_none(),
+            "requesting the live channel must not touch the RF state"
+        );
+    }
+
     fn production_wfb_loop_config() -> ProductionRuntimeWfbLoopConfig {
         production_runtime_flow_config().wfb_loop_config()
     }
@@ -16380,6 +17225,54 @@ mod tests {
         assert_eq!(telemetry.queue_send_failed, 0);
     }
 
+    #[test]
+    fn production_tx_ingress_priority_match_uses_destination_radio_port() {
+        let normal = valid_wfb_tx_datagram_for_radio_port(0);
+        let control = valid_wfb_tx_datagram_for_radio_port(2);
+
+        assert!(!production_tx_datagram_matches_priority_ports(
+            &normal,
+            &[2]
+        ));
+        assert!(production_tx_datagram_matches_priority_ports(
+            &control,
+            &[2]
+        ));
+    }
+
+    #[test]
+    fn production_tx_ingress_receiver_drains_priority_before_normal() {
+        let normal = queued_tx_datagram(valid_wfb_tx_datagram_for_radio_port(0));
+        let control = queued_tx_datagram(valid_wfb_tx_datagram_for_radio_port(2));
+        let (priority_sender, priority_receiver) = mpsc::sync_channel(4);
+        let (sender, receiver) = mpsc::sync_channel(4);
+        sender.try_send(normal).expect("normal queued");
+        priority_sender.try_send(control).expect("priority queued");
+        drop(priority_sender);
+        drop(sender);
+        let ingress = ProductionRuntimeTxIngressReceiver {
+            priority_receiver,
+            receiver,
+            stop: Arc::new(AtomicBool::new(false)),
+            counters: Arc::new(ProductionRuntimeTxIngressSharedCounters::default()),
+            handles: Vec::new(),
+        };
+
+        let first = ingress.try_recv_prioritized().expect("first datagram");
+        let second = ingress.try_recv_prioritized().expect("second datagram");
+
+        let first_observation = parse_tx_datagram(&first.data)
+            .ok()
+            .and_then(|parsed| runtime_wfb_channel_observation(parsed.ieee80211_frame))
+            .expect("first WFB observation");
+        let second_observation = parse_tx_datagram(&second.data)
+            .ok()
+            .and_then(|parsed| runtime_wfb_channel_observation(parsed.ieee80211_frame))
+            .expect("second WFB observation");
+        assert_eq!(first_observation.destination_radio_port, 2);
+        assert_eq!(second_observation.destination_radio_port, 0);
+    }
+
     fn runtime_tx_session(transport: MockTransport) -> RuntimeRadioSession<MockTransport> {
         let endpoints = UsbEndpoints {
             interface_number: 0,
@@ -16398,13 +17291,17 @@ mod tests {
     }
 
     fn valid_wfb_tx_datagram() -> Vec<u8> {
+        valid_wfb_tx_datagram_for_radio_port(0x03)
+    }
+
+    fn valid_wfb_tx_datagram_for_radio_port(radio_port: u8) -> Vec<u8> {
         let mut packet = Vec::new();
         packet.extend_from_slice(&0x0102_0304u32.to_be_bytes());
         packet.extend_from_slice(&[
             0x00, 0x00, 0x0d, 0x00, 0x00, 0x80, 0x08, 0x00, 0x08, 0x00, 0x37, 0x01, 0x03,
         ]);
         packet.extend_from_slice(&build_wfb_data_header(
-            WfbChannelId::new(0x000102, 0x03).expect("channel ID"),
+            WfbChannelId::new(0x000102, radio_port).expect("channel ID"),
             0,
         ));
         packet
@@ -16415,6 +17312,7 @@ mod tests {
             report_index: 0,
             peer: "127.0.0.1:5600".parse().expect("peer"),
             data,
+            received_unix_ms: runtime_unix_ms(),
         }
     }
 
@@ -16946,6 +17844,50 @@ mod tests {
         assert_eq!(max_burst_seen, 2);
         assert!(rx_polls >= 1);
         assert!(outcome.rx_polls >= 1);
+    }
+
+    #[test]
+    fn production_bridge_loop_executor_drains_paced_tx_bursts_before_rx() {
+        let config = ProductionRuntimeBridgeLoopRunConfig::from_bounds(0, 1, 4, 3)
+            .with_tx_min_interval(1_000);
+        let mut tx_remaining = 3u64;
+        let mut tx_in_burst = 0u32;
+        let mut max_burst_seen = 0u32;
+        let mut rx_polls = 0u32;
+
+        let outcome = run_production_bridge_loop(
+            config,
+            |_| {},
+            || false,
+            |step| -> Result<ProductionRuntimeBridgeLoopStepOutcome, std::convert::Infallible> {
+                match step {
+                    ProductionRuntimeBridgeLoopStep::TryTx if tx_remaining > 0 => {
+                        tx_remaining -= 1;
+                        tx_in_burst += 1;
+                        max_burst_seen = max_burst_seen.max(tx_in_burst);
+                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxProcessed)
+                    }
+                    ProductionRuntimeBridgeLoopStep::TryTx => {
+                        Ok(ProductionRuntimeBridgeLoopStepOutcome::TxEmpty)
+                    }
+                    ProductionRuntimeBridgeLoopStep::ReadRx { .. } => {
+                        rx_polls += 1;
+                        tx_in_burst = 0;
+                        Ok(ProductionRuntimeBridgeLoopStepOutcome::RxTimeout)
+                    }
+                }
+            },
+        )
+        .expect("loop outcome");
+
+        assert_eq!(
+            outcome.stop_reason,
+            ProductionRuntimeBridgeLoopStopReason::TxDatagramLimit
+        );
+        assert_eq!(outcome.tx_datagrams_processed, 3);
+        assert_eq!(max_burst_seen, 3);
+        assert_eq!(outcome.tx_polls, 3);
+        assert!(rx_polls >= 1);
     }
 
     #[test]
@@ -17572,8 +18514,12 @@ mod tests {
             RuntimeRadioCounters::default(),
         );
 
-        let report = super::apply_production_runtime_rx_startup_kick(&mut session, &config)
-            .expect("rx startup kick");
+        let report = super::apply_production_runtime_rx_startup_kick(
+            &mut session,
+            config.channel,
+            config.bandwidth,
+        )
+        .expect("rx startup kick");
 
         assert_eq!(
             report.frame_len,
@@ -17592,6 +18538,183 @@ mod tests {
         );
         assert_eq!(session.counters.usb_bulk_out_writes, 1);
         assert_eq!(session.counters.tx_frames, 1);
+    }
+
+    fn unique_asset_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wfb-asset-test-{label}-{}-{}",
+            std::process::id(),
+            super::runtime_unix_ms()
+        ));
+        fs::create_dir_all(&dir).expect("create asset test dir");
+        dir
+    }
+
+    #[test]
+    fn asset_path_prefers_env_asset_dir() {
+        let env_dir = unique_asset_test_dir("env");
+        let app_dir = unique_asset_test_dir("app");
+        fs::write(env_dir.join("rtl8812aefw.bin"), b"env").expect("write env asset");
+        fs::write(app_dir.join("rtl8812aefw.bin"), b"app").expect("write app asset");
+
+        let resolved = super::resolve_production_asset_path_with(
+            Path::new("/tmp/rtl8812aefw.bin"),
+            Some(env_dir.clone()),
+            Some(app_dir.clone()),
+        );
+
+        assert_eq!(resolved, env_dir.join("rtl8812aefw.bin"));
+        let _ = fs::remove_dir_all(env_dir);
+        let _ = fs::remove_dir_all(app_dir);
+    }
+
+    #[test]
+    fn asset_path_falls_back_to_app_support_dir() {
+        let env_dir = unique_asset_test_dir("env-missing");
+        let app_dir = unique_asset_test_dir("app-present");
+        let nested = app_dir.join("wfb-ref-rtl8812au/hal/phydm/rtl8812a");
+        fs::create_dir_all(&nested).expect("create nested app dir");
+        fs::write(nested.join("halhwimg8812a_mac.c"), b"tables").expect("write app asset");
+
+        let resolved = super::resolve_production_asset_path_with(
+            Path::new("/tmp/wfb-ref-rtl8812au/hal/phydm/rtl8812a/halhwimg8812a_mac.c"),
+            Some(env_dir.clone()),
+            Some(app_dir.clone()),
+        );
+
+        assert_eq!(resolved, nested.join("halhwimg8812a_mac.c"));
+        let _ = fs::remove_dir_all(env_dir);
+        let _ = fs::remove_dir_all(app_dir);
+    }
+
+    #[test]
+    fn asset_path_copies_legacy_tmp_asset_into_app_support_dir() {
+        let app_dir = unique_asset_test_dir("app-copy");
+        let legacy_dir = unique_asset_test_dir("legacy");
+        // Simulate the legacy /tmp staging area with a real file outside
+        // /tmp by exercising the pure resolver on a /tmp path that exists.
+        let legacy_asset = std::env::temp_dir().join(format!(
+            "wfb-asset-copy-{}-{}.bin",
+            std::process::id(),
+            super::runtime_unix_ms()
+        ));
+        fs::write(&legacy_asset, b"legacy").expect("write legacy asset");
+        // macOS std::env::temp_dir() is not literally /tmp, so call the
+        // resolver through a strip-compatible configured path only when the
+        // file really lives under /tmp; otherwise exercise copy-through with
+        // an explicit /tmp file.
+        let configured = PathBuf::from("/tmp").join(
+            legacy_asset
+                .file_name()
+                .expect("legacy asset file name")
+                .to_os_string(),
+        );
+        fs::copy(&legacy_asset, &configured).expect("stage asset under /tmp");
+
+        let resolved = super::resolve_production_asset_path_with(
+            &configured,
+            None,
+            Some(app_dir.clone()),
+        );
+
+        // Current run still uses the legacy path...
+        assert_eq!(resolved, configured);
+        // ...but the asset was copied through to the stable directory.
+        let copied = app_dir.join(configured.strip_prefix("/tmp").expect("tmp prefix"));
+        assert!(copied.is_file(), "asset copied into app-support dir");
+        assert_eq!(fs::read(&copied).expect("read copied"), b"legacy");
+
+        let _ = fs::remove_file(&configured);
+        let _ = fs::remove_file(&legacy_asset);
+        let _ = fs::remove_dir_all(app_dir);
+        let _ = fs::remove_dir_all(legacy_dir);
+    }
+
+    #[test]
+    fn asset_path_outside_tmp_is_unchanged() {
+        let resolved = super::resolve_production_asset_path_with(
+            Path::new("/opt/arc/firmware/rtl8812aefw.bin"),
+            Some(PathBuf::from("/nonexistent-env")),
+            Some(PathBuf::from("/nonexistent-app")),
+        );
+        assert_eq!(resolved, Path::new("/opt/arc/firmware/rtl8812aefw.bin"));
+    }
+
+    #[test]
+    fn asset_path_missing_everywhere_returns_configured_path() {
+        let resolved = super::resolve_production_asset_path_with(
+            Path::new("/tmp/wfb-asset-test-definitely-missing.bin"),
+            Some(PathBuf::from("/nonexistent-env")),
+            Some(PathBuf::from("/nonexistent-app")),
+        );
+        assert_eq!(
+            resolved,
+            Path::new("/tmp/wfb-asset-test-definitely-missing.bin")
+        );
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_does_not_kick_under_fresh_rx() {
+        let start = std::time::Instant::now();
+        let mut watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(5_000, start);
+        let now = start + Duration::from_millis(6_000);
+        watchdog.record_rx(now - Duration::from_millis(100));
+        assert!(!watchdog.should_rekick(now, true));
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_kicks_at_silence_threshold() {
+        let start = std::time::Instant::now();
+        let mut watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(5_000, start);
+        watchdog.record_rx(start);
+        let before_threshold = start + Duration::from_millis(4_999);
+        assert!(!watchdog.should_rekick(before_threshold, true));
+        let at_threshold = start + Duration::from_millis(5_000);
+        assert!(watchdog.should_rekick(at_threshold, true));
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_rate_limits_between_kicks() {
+        let start = std::time::Instant::now();
+        let mut watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(5_000, start);
+        let first_kick_at = start + Duration::from_millis(5_000);
+        assert!(watchdog.should_rekick(first_kick_at, true));
+        watchdog.record_kick(first_kick_at);
+        assert_eq!(watchdog.rekick_count(), 1);
+
+        let still_limited = first_kick_at + Duration::from_millis(4_999);
+        assert!(!watchdog.should_rekick(still_limited, true));
+        assert!(!watchdog.kick_allowed(still_limited));
+
+        let limit_elapsed = first_kick_at + Duration::from_millis(5_000);
+        assert!(watchdog.should_rekick(limit_elapsed, true));
+        assert!(watchdog.kick_allowed(limit_elapsed));
+        watchdog.record_kick(limit_elapsed);
+        assert_eq!(watchdog.rekick_count(), 2);
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_does_not_kick_when_lifecycle_not_ready() {
+        let start = std::time::Instant::now();
+        let watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(5_000, start);
+        let silent = start + Duration::from_millis(60_000);
+        assert!(!watchdog.should_rekick(silent, false));
+        assert!(watchdog.should_rekick(silent, true));
+    }
+
+    #[test]
+    fn rx_liveness_watchdog_zero_window_disables_rekick() {
+        let start = std::time::Instant::now();
+        let watchdog = super::ProductionRuntimeRxLivenessWatchdog::new(0, start);
+        assert!(!watchdog.enabled());
+        let silent = start + Duration::from_millis(60_000);
+        assert!(!watchdog.should_rekick(silent, true));
+    }
+
+    #[test]
+    fn rx_silence_rekick_default_is_five_seconds() {
+        assert_eq!(super::PRODUCTION_RX_SILENCE_REKICK_DEFAULT_MS, 5_000);
+        assert_eq!(super::PRODUCTION_RX_REKICK_MIN_INTERVAL_MS, 5_000);
     }
 
     #[test]

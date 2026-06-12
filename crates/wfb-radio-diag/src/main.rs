@@ -23535,6 +23535,7 @@ fn radio_run_runtime_config_from_resolved(
         tx_binds: args.tx_binds.clone(),
         duration_ms: args.duration_ms,
         rx_timeout_ms: args.rx_timeout_ms,
+        rx_silence_rekick_ms: wfb_radio_runtime::production_rx_silence_rekick_ms_from_env(),
         tx_burst_limit: args.tx_burst_limit,
         tx_min_interval_us: args.tx_min_interval_us,
         airtime_schedule: ProductionRuntimeAirtimeSchedule::continuous(),
@@ -23708,6 +23709,9 @@ fn radio_run_execution_inputs(
         heartbeat_led: args.heartbeat_led.to_config(),
         process_signal_stop: false,
         external_stop_requested: None,
+        external_rx_kick_requested: None,
+        external_retune_requested: None,
+        external_current_channel: None,
     };
     Ok((inputs, init_assets))
 }
@@ -24151,6 +24155,7 @@ fn radio_run_failure_report(
         tx_power_control: None,
         tx_calibration_profile: None,
         rx_startup_kick: None,
+        last_retune: None,
         heartbeat_led: None,
         airtime: wfb_radio_runtime::ProductionRuntimeAirtimeReport {
             schedule: ProductionRuntimeAirtimeSchedule::continuous(),
@@ -24303,12 +24308,16 @@ fn runtime_flow_report(args: RuntimeFlowArgs) -> RuntimeFlowReport {
             extension_frames: bridge.rx.extension_frames,
             wfb_channel_observations: Vec::new(),
             last_rx_unix_ms: None,
+            rx_rekick_count: 0,
+            last_rekick_unix_ms: None,
         },
         tx: RuntimeFlowTxTelemetry {
             ingress_datagrams_received: bridge.datagrams_received,
             ingress_bytes_received: bridge.submit_counters.bytes_written,
             ingress_queue_send_failed: 0,
             ingress_pending_datagrams: 0,
+            last_ingress_rx_unix_ms: None,
+            last_priority_ingress_rx_unix_ms: None,
             datagrams_received: bridge.datagrams_received,
             submitted_frames: bridge.submit_counters.submitted,
             failed_submissions: bridge.submit_counters.failed,
@@ -24317,6 +24326,8 @@ fn runtime_flow_report(args: RuntimeFlowArgs) -> RuntimeFlowReport {
             wfb_channel_observations: Vec::new(),
             tx_binds: Vec::new(),
             last_submit_unix_ms: None,
+            last_ingress_to_submit_ms: None,
+            last_submit_duration_ms: None,
         },
         counters: bridge.counters,
         result: bridge.result,

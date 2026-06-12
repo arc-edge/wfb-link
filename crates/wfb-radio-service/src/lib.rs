@@ -12,7 +12,8 @@ use radio_core::{
 };
 use serde::Deserialize;
 use wfb_radio_runtime::{
-    plan_rtl8812au_efuse_tx_power, run_production_runtime_flow, AndroidUsbHostConfig,
+    plan_rtl8812au_efuse_tx_power, production_rx_silence_rekick_ms_from_env,
+    resolve_production_asset_path, run_production_runtime_flow, AndroidUsbHostConfig,
     LedHeartbeatConfig, MacosUsbHostConfig, ProductionRuntimeAirtimeMode,
     ProductionRuntimeAirtimeSchedule, ProductionRuntimeFlowConfig,
     ProductionRuntimeFlowExecutionInputs, ProductionRuntimeFlowReport,
@@ -943,6 +944,7 @@ pub fn service_runtime_config_from_resolved(
         tx_binds: resolved.tx_binds.clone(),
         duration_ms: resolved.duration_ms,
         rx_timeout_ms: resolved.rx_timeout_ms,
+        rx_silence_rekick_ms: production_rx_silence_rekick_ms_from_env(),
         tx_burst_limit: resolved.tx_burst_limit,
         tx_min_interval_us: resolved.tx_min_interval_us,
         max_datagrams: resolved.max_datagrams,
@@ -971,10 +973,11 @@ pub fn service_runtime_inputs_from_resolved(
     resolved: &ResolvedServiceRun,
     channel: Channel,
 ) -> std::result::Result<ProductionRuntimeFlowExecutionInputs, RuntimeRadioError> {
-    let firmware_image = FirmwareImage::load_external(&resolved.firmware).map_err(|error| {
+    let firmware_path = resolve_production_asset_path(&resolved.firmware);
+    let firmware_image = FirmwareImage::load_external(&firmware_path).map_err(|error| {
         RuntimeRadioError::new(
             "service_firmware_load_failed",
-            format!("{}: {error}", resolved.firmware.display()),
+            format!("{}: {error}", firmware_path.display()),
         )
     })?;
     let condition_env = RealtekConditionEnv::rtl8812au_awus036ach_default();
@@ -1032,6 +1035,9 @@ pub fn service_runtime_inputs_from_resolved(
         },
         process_signal_stop: true,
         external_stop_requested: None,
+        external_rx_kick_requested: None,
+        external_retune_requested: None,
+        external_current_channel: None,
     })
 }
 
@@ -1453,6 +1459,7 @@ fn load_service_realtek_table_plan(
     kind: RealtekTableKind,
     condition_env: RealtekConditionEnv,
 ) -> std::result::Result<RealtekTablePlan, RuntimeRadioError> {
+    let source_path = &resolve_production_asset_path(source_path);
     let source = fs::read_to_string(source_path).map_err(|error| {
         RuntimeRadioError::new(
             "service_realtek_table_source_read_failed",
