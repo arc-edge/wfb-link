@@ -6,3 +6,4 @@ target/
 *.jsonl
 captures/
 reports/
+__pycache__/
